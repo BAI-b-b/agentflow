@@ -50,3 +50,14 @@ async def test_tool_async_run(registry):
     tool = registry.get("calculator")
     result = await tool.run(expression="(1+2)**3")
     assert result["value"] == 27
+
+
+def test_http_probe_max_bytes_validation():
+    """http_probe 的 max_bytes 参数可配置，拒绝负数。"""
+    from backend.tools.realworld import http_probe
+
+    with pytest.raises(ValueError):
+        as_tool(http_probe).callable("http://example.com", max_bytes=-1)
+    # schema 中应包含 max_bytes 参数
+    params = {p.name for p in as_tool(http_probe).parameters}
+    assert "max_bytes" in params

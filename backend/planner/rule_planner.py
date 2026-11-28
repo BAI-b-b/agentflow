@@ -5,7 +5,8 @@
     2. 作为 LangChainPlanner 的降级兜底（fallback）；
     3. 展示"自然语言 -> 复杂自动化任务"的转换思路。
 
-真实项目中可替换为 LLM 规划 + 校验器（校验生成 DAG 的合法性）。
+算术意图额外支持中文数字与口语化运算表达（如"三点五乘以二"），
+在没有 LLM 的情况下也能理解常见的自然语言算式。
 """
 
 from __future__ import annotations
@@ -16,6 +17,21 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from ..models import TaskNode, Workflow
 from ..tools.base import ToolRegistry
+
+
+# 中文数字 -> 阿拉伯数字映射
+_CN_DIGITS = {
+    "零": 0, "〇": 0, "一": 1, "二": 2, "两": 2, "三": 3, "四": 4,
+    "五": 5, "六": 6, "七": 7, "八": 8, "九": 9,
+}
+
+# 口语化运算符 -> 符号（按长度降序，避免"乘以"被"乘"截断）
+_OP_WORDS = [
+    ("乘以", "*"), ("乘", "*"), ("×", "*"),
+    ("加上", "+"), ("加", "+"),
+    ("减去", "-"), ("减", "-"),
+    ("除以", "/"), ("除", "/"), ("÷", "/"),
+]
 
 
 class RulePlanner:
@@ -32,18 +48,16 @@ class RulePlanner:
         nodes: List[TaskNode] = []
         text = instruction.strip()
 
-        # 意图 1：算术计算
-        expr_match = re.search(r"计算|算一下|等于多少|evaluate|calculate", text, re.I)
-        if expr_match:
-            expression = self._extract_expression(text)
-            if expression:
-                nodes.append(
-                    TaskNode(
-                        id="t_calc",
-                        tool="calculator",
-                        params={"expression": expression},
-                    )
+        # 意图 1：算术计算（基于能否提取出合法表达式，不依赖固定触发词）
+        expression = self._extract_expression(text)
+        if expression:
+            nodes.append(
+                TaskNode(
+                    id="t_calc",
+                    tool="calculator",
+                    params={"expression": expression},
                 )
+            )
 
         # 意图 2：文本统计
         if re.search(r"统计|字数|词数|行数|stats", text, re.I):
@@ -98,10 +112,65 @@ class RulePlanner:
         return match.group(1).strip() if match else None
 
     @staticmethod
-    def _extract_expression(text: str) -> Optional[str]:
-        """提取算术表达式，去除常见的中文量词后缀。"""
-        cleaned = re.sub(r"计算|算一下|等于多少|是多少|的结果|evaluate|calculate", "", text, flags=re.I)
+    def _cn_int_to_int(token: str) -> int:
+        """把中文整数（含十/百/千）转成 int，如 二十三 -> 23。"""
+        if not token:
+            return 0
+        total = 0
+        current = 0
+        for ch in token:
+            if ch in _CN_DIGITS:
+                current = _CN_DIGITS[ch]
+            elif ch == "十":
+                total += (current or 1) * 10
+                current = 0
+            elif ch == "百":
+                total += (current or 1) * 100
+                current = 0
+            elif ch == "千":
+                total += (current or 1) * 1000
+                current = 0
+        return total + current
+
+    @classmethod
+    def _cn_number_to_str(cls, token: str) -> str:
+        """把中文数字（可带'点'小数）转成数字字符串，如 三点五 -> 3.5。"""
+        if "点" in token:
+            int_part, _, dec_part = token.partition("点")
+            integer = cls._cn_int_to_int(int_part) if int_part else 0
+            decimals = "".join(
+                str(_CN_DIGITS[ch]) for ch in dec_part if ch in _CN_DIGITS
+            )
+            return f"{integer}.{decimals}" if decimals else str(integer)
+        return str(cls._cn_int_to_int(token))
+
+    @classmethod
+    def _extract_expression(cls, text: str) -> Optional[str]:
+        """从自然语言提取算术表达式，支持中文数字与口语化运算符。"""
+        cleaned = re.sub(
+            r"计算|帮我算|算一下|算算|等于多少|是多少|的结果|evaluate|calculate",
+            "",
+            text,
+            flags=re.I,
+        )
+        # 去掉"一下""下"等残留在数字前的量词，避免 十三.五 这类误解析
+        cleaned = re.sub(r"^一下|^下", "", cleaned)
         cleaned = cleaned.strip(" 。.,，？?")
-        # 仅保留数字与运算符，避免把自然语言塞进表达式
-        expr = "".join(ch for ch in cleaned if ch.isdigit() or ch in "+-*/()%^ ")
-        return expr.strip() or None
+
+        # 口语化运算符 -> 符号
+        for word, symbol in _OP_WORDS:
+            cleaned = cleaned.replace(word, symbol)
+
+        # 中文数字 -> 阿拉伯数字（匹配连续中文数字/点）
+        def _replace_cn(match: "re.Match[str]") -> str:
+            return cls._cn_number_to_str(match.group(0))
+
+        cleaned = re.sub(r"[零〇一二两三四五六七八九十百千万点]+", _replace_cn, cleaned)
+
+        # 仅保留数字与运算符；去掉纯数字无运算符的情况（避免把"统计第五行"当算式）
+        expr = "".join(
+            ch for ch in cleaned if ch.isdigit() or ch in "+-*/()%^ ."
+        ).strip()
+        if not expr or not re.search(r"[+\-*/%^]", expr):
+            return None
+        return expr

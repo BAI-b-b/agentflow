@@ -183,25 +183,36 @@ def file_inventory(path: str, large_bytes: int = 100000) -> Dict[str, Any]:
 
 @tool(
     name="http_probe",
-    description="真实 HTTP GET 探测，返回状态码与耗时，用于服务健康检查。",
+    description="真实 HTTP GET 探测，返回状态码、响应头与正文，用于健康检查或抓取页面内容。",
     parameters=[
         ToolParameter(name="url", type="string", description="探测地址"),
         ToolParameter(name="timeout", type="number", description="超时秒数", required=False, default=5.0),
+        ToolParameter(name="max_bytes", type="integer", description="最多读取的正文字节数，默认 65536；0 表示不读取正文", required=False, default=65536),
     ],
 )
-def http_probe(url: str, timeout: float = 5.0) -> Dict[str, Any]:
+def http_probe(url: str, timeout: float = 5.0, max_bytes: int = 65536) -> Dict[str, Any]:
     if not url.startswith(("http://", "https://")):
         raise ValueError("url 必须以 http:// 或 https:// 开头")
+    if max_bytes < 0:
+        raise ValueError("max_bytes 不能为负数")
     started = time.perf_counter()
     try:
         with urllib.request.urlopen(url, timeout=timeout) as resp:
-            body = resp.read(512)
-            return {
+            body = resp.read(max_bytes) if max_bytes else b""
+            headers = {k: v for k, v in list(resp.headers.items())[:20]}
+            payload: Dict[str, Any] = {
                 "url": url,
                 "status": resp.status,
-                "bytes_sample": len(body),
+                "content_type": resp.headers.get("Content-Type", ""),
+                "bytes_read": len(body),
+                "truncated": max_bytes > 0 and len(body) >= max_bytes,
+                "headers": headers,
                 "elapsed_ms": (time.perf_counter() - started) * 1000,
             }
+            # 仅当内容是文本时附上正文片段，避免二进制乱码
+            if body and "text/" in resp.headers.get("Content-Type", ""):
+                payload["body_sample"] = body.decode(resp.headers.get_content_charset() or "utf-8", errors="replace")[:2000]
+            return payload
     except urllib.error.HTTPError as exc:
         return {"url": url, "status": exc.code, "error": str(exc), "elapsed_ms": (time.perf_counter() - started) * 1000}
     except Exception as exc:  # noqa: BLE001

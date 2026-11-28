@@ -20,7 +20,7 @@ class Settings:
     llm_provider: str = ""  # "openai" | "ollama" | ""
     llm_model: str = "gpt-4o-mini"
     openai_api_key: str = ""
-    redis_url: str = ""  # 预留：接入 Redis 做任务队列 / 结果缓存
+    db_path: str = "agentflow.db"  # 执行历史 SQLite 路径（容器内可挂载卷）
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -35,7 +35,7 @@ class Settings:
             llm_provider=os.getenv("AGENTFLOW_LLM_PROVIDER", ""),
             llm_model=os.getenv("AGENTFLOW_LLM_MODEL", "gpt-4o-mini"),
             openai_api_key=os.getenv("OPENAI_API_KEY", ""),
-            redis_url=os.getenv("REDIS_URL", ""),
+            db_path=os.getenv("AGENTFLOW_DB_PATH", "agentflow.db"),
         )
 
 

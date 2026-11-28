@@ -85,3 +85,45 @@ def test_rule_planner_distinct_intents():
     assert [n.tool for n in stats.nodes] == ["text_stats"]
     assert [n.tool for n in search.nodes] == ["mock_search", "mock_llm"]
     assert search.nodes[1].depends_on == ["t_search"]
+
+
+def test_rule_planner_chinese_numbers():
+    planner = RulePlanner(register_builtin_tools(ToolRegistry()))
+    cases = {
+        "三点五乘以二": "3.5*2",
+        "帮我算一下三点五乘以二": "3.5*2",
+        "十除以二": "10/2",
+        "计算二加三": "2+3",
+        "二十三减七": "23-7",
+        "计算 (1+2)*3": "(1+2)*3",
+    }
+    for text, expected in cases.items():
+        nodes = planner.plan(text).nodes
+        assert nodes[0].tool == "calculator", text
+        assert nodes[0].params["expression"] == expected, text
+
+
+def test_critic_report_quality():
+    """报告过短/无结构时应被 Critic 拦下，正常报告通过。"""
+    from backend.models import TaskResult
+
+    engine = WorkflowEngine(register_builtin_tools(ToolRegistry()))
+    import asyncio
+
+    workflow = Workflow(
+        id="wf_quality",
+        nodes=[TaskNode(id="t", tool="calculator", params={"expression": "1+1"})],
+    )
+    result = asyncio.run(engine.execute(workflow))
+    # 注入一个带报告的伪结果：短报告应 FAIL
+    result.task_results.append(
+        TaskResult(task_id="report", status=TaskStatus.SUCCEEDED, output={"markdown": "短"})
+    )
+    verdict = CriticAgent(min_report_chars=80).review(result)
+    assert verdict.passed is False
+    assert any("报告质量" in r for r in verdict.reasons)
+
+    # 正常长度且带标题的报告应通过
+    result.task_results[-1].output = {"markdown": "# 体检报告\n\n" + "内容" * 60}
+    verdict2 = CriticAgent(min_report_chars=80).review(result)
+    assert verdict2.passed is True

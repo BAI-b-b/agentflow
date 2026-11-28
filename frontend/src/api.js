@@ -24,3 +24,21 @@ export async function runEvaluation() {
   if (!response.ok) throw new Error('评测请求失败')
   return response.json()
 }
+
+export async function listHistory(limit = 20) {
+  const response = await fetch(`/api/v1/history?limit=${limit}`)
+  if (!response.ok) throw new Error('加载历史失败')
+  return response.json()
+}
+
+export async function getHistoryStats() {
+  const response = await fetch('/api/v1/history/stats/summary')
+  if (!response.ok) throw new Error('加载统计失败')
+  return response.json()
+}
+
+export async function getHistoryDetail(id) {
+  const response = await fetch(`/api/v1/history/${id}`)
+  if (!response.ok) throw new Error('加载详情失败')
+  return response.json()
+}

@@ -14,7 +14,7 @@ COPY --from=builder /install /usr/local
 RUN useradd --create-home appuser
 COPY backend ./backend
 COPY examples ./examples
-RUN chown -R appuser:appuser /app
+RUN mkdir -p /app/data && chown -R appuser:appuser /app
 USER appuser
 
 ENV PYTHONUNBUFFERED=1 \

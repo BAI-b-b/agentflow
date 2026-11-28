@@ -1,10 +1,11 @@
 """工具调用评测集。
 
-衡量两个核心指标（对应 JD 的"工具能力建设"方向）：
+衡量两个核心指标：
     1. 工具选择准确率（tool selection accuracy）
     2. 参数填充准确率（argument accuracy）
 
 评测用例以数据驱动方式维护，新增 case 即可扩展。
+这样工具能力的改进可以被量化验证，而不是凭感觉。
 """
 
 from __future__ import annotations

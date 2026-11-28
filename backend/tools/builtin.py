@@ -1,6 +1,6 @@
 """内置工具集。
 
-覆盖 JD 中"工具能力建设"与"评测集"方向的示例工具：
+一组基础能力工具，覆盖常见 Agent 场景：
     - calculator: 安全算术表达式求值（禁用 eval）
     - text_stats: 文本统计
     - json_extract: 从 JSON 路径提取值

@@ -47,7 +47,7 @@ def create_app() -> FastAPI:
     base_planner = RulePlanner(registry)
     planner = _try_build_langchain_planner(base_planner)
     benchmark = Benchmark(registry)
-    history = HistoryStore()
+    history = HistoryStore(db_path=settings.db_path)
 
     # 2. 创建应用
     app = FastAPI(
