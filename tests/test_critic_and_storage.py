@@ -211,6 +211,21 @@ def test_rule_planner_date_countdown():
     assert nodes[0].params["target"] == "2027年"
 
 
+def test_rule_planner_fact_question():
+    """事实问答应规划为 检索 → 基于证据回答 的 DAG。"""
+    from backend.tools.realworld import register_realworld_tools
+
+    registry = register_builtin_tools(ToolRegistry())
+    register_realworld_tools(registry)
+    planner = RulePlanner(registry, use_real_llm_fallback=False)
+
+    nodes = planner.plan("小米CEO是谁").nodes
+    assert [node.tool for node in nodes] == ["web_search", "llm_answer"]
+    assert nodes[0].params["query"] == "小米CEO"  # 疑问词已清洗
+    assert nodes[1].depends_on == ["t_search"]
+    assert nodes[1].params["evidence"] == "{{t_search.output}}"
+
+
 def test_rule_planner_fallback_strategy():
     """兜底策略可控：强制 mock 或强制真实 LLM，不依赖本机探测结果。"""
     from backend.tools.realworld import register_realworld_tools
@@ -219,10 +234,10 @@ def test_rule_planner_fallback_strategy():
     register_realworld_tools(registry)
 
     off = RulePlanner(registry, use_real_llm_fallback=False)
-    assert off.plan("小米CEO是谁").nodes[0].tool == "mock_llm"
+    assert off.plan("你好啊").nodes[0].tool == "mock_llm"
 
     on = RulePlanner(registry, use_real_llm_fallback=True)
-    assert on.plan("小米CEO是谁").nodes[0].tool == "llm_answer"
+    assert on.plan("你好啊").nodes[0].tool == "llm_answer"
 
 
 def test_critic_rejects_echo_only():
@@ -243,3 +258,26 @@ def test_critic_rejects_echo_only():
     verdict = CriticAgent().review(result)
     assert verdict.passed is False
     assert any("仅回显" in r for r in verdict.reasons)
+
+
+def test_critic_rejects_no_evidence():
+    """事实问答没拿到可靠证据时，Critic 不能判 PASS 假装完成。"""
+    from backend.models import TaskResult, WorkflowResult
+
+    result = WorkflowResult(
+        workflow_id="wf_noev",
+        status=TaskStatus.SUCCEEDED,
+        task_results=[
+            TaskResult(
+                task_id="t_answer",
+                status=TaskStatus.SUCCEEDED,
+                output={
+                    "answer": "检索源未找到可靠证据，无法回答该问题",
+                    "grounded": False,
+                },
+            )
+        ],
+    )
+    verdict = CriticAgent().review(result)
+    assert verdict.passed is False
+    assert any("未找到可靠证据" in r for r in verdict.reasons)

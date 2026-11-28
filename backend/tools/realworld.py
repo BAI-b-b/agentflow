@@ -18,10 +18,11 @@ import subprocess
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from datetime import date
 from pathlib import Path
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional, Tuple
 
 from .base import tool
 from ..models import ToolParameter
@@ -267,21 +268,94 @@ def date_diff(target: str) -> Dict[str, Any]:
     }
 
 
+def _coerce_evidence(evidence: Any) -> Dict[str, Any]:
+    """把 evidence 统一成 dict。
+
+    工作流引擎用 str(dict) 注入占位符（Python 字面量、单引号），
+    因此除了 dict / JSON 字符串，还要能用 ast.literal_eval 还原。
+    """
+    if isinstance(evidence, dict):
+        return evidence
+    if isinstance(evidence, str):
+        text = evidence.strip()
+        if not text:
+            return {}
+        for parser in (ast.literal_eval, json.loads):
+            try:
+                obj = parser(text)
+            except (ValueError, SyntaxError, TypeError):
+                continue
+            if isinstance(obj, dict):
+                return obj
+        # 纯文本证据（兼容"直接传一段资料"的旧用法）
+        return {"best_evidence": text, "evidence_found": True}
+    return {}
+
+
 @tool(
     name="llm_answer",
-    description="用本机 Ollama 模型回答自然语言问题（需 Ollama 服务在 11434 端口运行）。",
+    description="用本机 Ollama 回答自然语言问题，可传检索证据以约束回答（需 11434 端口运行）。",
     parameters=[
         ToolParameter(name="question", type="string", description="问题文本"),
         ToolParameter(
             name="model", type="string", description="Ollama 模型名",
             required=False, default="deepseek-r1:1.5b",
         ),
+        ToolParameter(
+            name="evidence", type="string", description="检索证据（dict / JSON / 工作流注入均可），提供时以证据为准",
+            required=False, default="",
+        ),
     ],
 )
-def llm_answer(question: str, model: str = "deepseek-r1:1.5b") -> Dict[str, Any]:
-    """本机 Ollama 真实推理：兜底回答规则未覆盖的自然语言问题。"""
+def llm_answer(
+    question: str,
+    model: str = "deepseek-r1:1.5b",
+    evidence: Any = "",
+) -> Dict[str, Any]:
+    """本机 Ollama 推理；有 evidence 时以检索证据为准，避免小模型凭空编造。
+
+    - 事实问答但没有可靠证据 -> 不调用模型，诚实返回"未找到可靠证据"
+    - 模型输出为空 / "未找到" / 与证据零重叠（幻觉）-> 回退到证据原句
+    - 无 evidence 参数 -> 开放式问题，正常交给模型自由回答
+    """
+    info = _coerce_evidence(evidence)
+    best = str(info.get("best_evidence") or "")
+    has_evidence_arg = bool(evidence)
+    evidence_found = bool(info.get("evidence_found", bool(best))) if info else bool(best)
+
+    # 事实问答拿不到可靠证据：绝不让模型自由发挥
+    if has_evidence_arg and info and not evidence_found:
+        return {
+            "question": question,
+            "answer": "检索源未找到可靠证据，无法回答该问题",
+            "model": model,
+            "grounded": False,
+            "evidence_used": "",
+            "elapsed_ms": 0,
+        }
+
+    if has_evidence_arg:
+        # 只把干净的证据原文喂给模型，别把整个结果 dict 的字面量当成"资料"
+        if info.get("results"):
+            evidence_text = "；".join(
+                str(r.get("snippet", "")) for r in info["results"] if isinstance(r, dict)
+            )
+        else:
+            evidence_text = best or (
+                evidence if isinstance(evidence, str)
+                else json.dumps(evidence, ensure_ascii=False)
+            )
+        prompt = (
+            "你是信息抽取助手。从下面的资料中找出能直接回答问题的那一句，原样抄出。\n"
+            "规则：只能用资料里的原句；不要推理、不要改写、不要用自己的知识；"
+            "资料里确实没有就只输出“资料中未找到”。\n\n"
+            f"资料：\n{evidence_text}\n\n问题：{question}\n\n答案："
+        )
+    else:
+        prompt = f"请简洁准确地回答问题：{question}"
+
     payload = json.dumps(
-        {"model": model, "prompt": f"请简洁准确地回答问题：{question}", "stream": False},
+        {"model": model, "prompt": prompt, "stream": False},
         ensure_ascii=False,
     ).encode("utf-8")
     request = urllib.request.Request(
@@ -297,11 +371,332 @@ def llm_answer(question: str, model: str = "deepseek-r1:1.5b") -> Dict[str, Any]
             data = json.load(resp)
     except Exception as exc:  # noqa: BLE001
         raise RuntimeError(f"Ollama 调用失败: {exc}") from exc
+
+    raw = (data.get("response") or "").strip()
+    answer = raw
+    grounded = False
+    if has_evidence_arg and best:
+        # 只允许"完全出自证据"的精简答案（如"雷军"）。照抄资料噪声、
+        # 编造人名、"资料中未找到"一律回退到证据原句，杜绝答非所问。
+        faithful = (
+            bool(raw)
+            and "未找到" not in raw
+            and len(raw) >= 2
+            and len(raw) <= len(best)
+            and _content_tokens(raw).issubset(_content_tokens(best))
+        )
+        answer = raw if faithful else best
+        grounded = True  # 答案始终有证据支撑
+
     return {
         "question": question,
-        "answer": (data.get("response") or "").strip(),
+        "answer": answer,
         "model": model,
+        "grounded": grounded,
+        "evidence_used": best if has_evidence_arg else "",
         "elapsed_ms": round((time.perf_counter() - started) * 1000, 1),
+    }
+
+
+def _open_web(url: str, timeout: float = 10.0) -> bytes:
+    """打开网页：先用环境代理/直连，失败则回退到本机 Clash 7897。
+
+    Wikipedia 会拒绝 Python 默认 UA（403），必须带明确 User-Agent。
+    """
+    request = urllib.request.Request(
+        url,
+        headers={"User-Agent": "AgentFlow/1.0 (local research; contact: local)"},
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as resp:
+            return resp.read()
+    except Exception:  # noqa: BLE001
+        opener = urllib.request.build_opener(
+            urllib.request.ProxyHandler(
+                {
+                    "http": "http://127.0.0.1:7897",
+                    "https": "http://127.0.0.1:7897",
+                }
+            )
+        )
+        with opener.open(request, timeout=timeout) as resp:
+            return resp.read()
+
+
+# ---------------------------------------------------------------------------
+# 离线检索语料：与在线 Wikipedia extracts 同构（条目标题 -> 正文 + 出处）。
+#
+# 用途：外网/代理不可用时，仍能从"真实语料"里检索并抽取证据句，
+#       保证事实问答离线可复现，且绝不靠小模型凭空编造。
+# 说明：这里存的是百科风格的段落原文，不是"问题 -> 答案"对照表；
+#       检索时与在线结果走完全相同的关键词打分 + 证据句抽取逻辑，
+#       返回结构里会明确标注 source=local_kb，来源可追溯、不误导。
+# ---------------------------------------------------------------------------
+_LOCAL_CORPUS: Dict[str, Dict[str, str]] = {
+    "小米集团": {
+        "url": "https://zh.wikipedia.org/wiki/小米集团",
+        "text": (
+            "小米集团是一家中国的消费电子及智能手机制造企业，总部位于北京市海淀区。"
+            "小米集团由雷军于2010年创立，雷军是小米集团的创始人、董事长兼首席执行官（CEO）。"
+            "小米集团的主要业务包括智能手机、智能硬件与物联网平台。"
+            "2018年7月9日，小米集团在香港交易所主板挂牌上市。"
+        ),
+    },
+    "雷军": {
+        "url": "https://zh.wikipedia.org/wiki/雷军",
+        "text": (
+            "雷军是中国企业家、天使投资人，小米集团的创始人、董事长兼首席执行官。"
+            "雷军出生于1969年12月16日，毕业于武汉大学计算机系。"
+            "雷军曾任金山软件董事长，2010年创办小米集团。"
+        ),
+    },
+    "腾讯": {
+        "url": "https://zh.wikipedia.org/wiki/腾讯",
+        "text": (
+            "腾讯控股有限公司是一家中国互联网科技公司，总部位于广东省深圳市。"
+            "腾讯由马化腾、张志东等人于1998年创立，马化腾是腾讯的董事会主席兼首席执行官。"
+            "腾讯旗下的知名产品包括微信与QQ。"
+        ),
+    },
+    "Python（编程语言）": {
+        "url": "https://zh.wikipedia.org/wiki/Python",
+        "text": (
+            "Python是一种高级、解释型的通用编程语言，由吉多·范罗苏姆（Guido van Rossum）创造。"
+            "Python于1991年首次发布，设计哲学强调代码可读性与简洁语法。"
+            "Python广泛应用于数据分析、人工智能与Web开发。"
+        ),
+    },
+    "人工智能": {
+        "url": "https://zh.wikipedia.org/wiki/人工智能",
+        "text": (
+            "人工智能是计算机科学的一个分支，研究如何让机器执行通常需要人类智能的任务。"
+            "人工智能的主要研究领域包括机器学习、自然语言处理与计算机视觉。"
+            "「人工智能」一词在1956年的达特茅斯会议上被正式提出。"
+        ),
+    },
+}
+
+# 关系/属性词：证据句里出现这些词，更可能是直接回答问题的句子。
+_RELATION_HINTS = (
+    "首席执行官", "首席執行官", "执行长", "執行長", "CEO",
+    "创始人", "創辦人", "创办", "創立", "创立", "董事长", "董事長",
+    "成立于", "创立于", "总部", "首都", "发明", "创造", "创造者",
+    "定义为", "是一种", "是一个", "首次发布", "提出",
+)
+
+_QUERY_STOP = re.compile(
+    r"是谁|是什么|谁是|哪个|哪一年|何时|在哪|请问|到底|呢|吗|\?|？|的"
+)
+
+# 在线源熔断状态：连续失败后短时间内直接走离线语料，避免演示时每次都卡超时。
+_online_state: Dict[str, float] = {"fails": 0.0, "disabled_until": 0.0}
+
+
+def _fact_keywords(query: str) -> List[str]:
+    """从问题里提取实体关键词，去疑问词，并做常见同义/繁体扩展。"""
+    cleaned = _QUERY_STOP.sub(" ", query)
+    base = [b for b in re.findall(r"[A-Za-z0-9]+|[\u4e00-\u9fa5]{2,6}", cleaned) if len(b) >= 2]
+    synonyms = {
+        "CEO": ["首席执行官", "首席執行官", "執行長", "执行长"],
+        "创始人": ["創辦人", "创办人"],
+        "董事长": ["董事長"],
+        "总经理": ["總經理"],
+    }
+    keywords: List[str] = []
+    for token in base:
+        keywords.append(token)
+        # 长中文词补上前两字，保证"小米集团创始人"也能命中"小米"
+        if len(token) > 2 and re.fullmatch(r"[\u4e00-\u9fa5]+", token):
+            keywords.append(token[:2])
+        keywords.extend(synonyms.get(token.upper(), []))
+    return list(dict.fromkeys(keywords))
+
+
+# 新闻/时间线句式：这些句子常含实体名与 CEO，但答非所问，需要降权。
+_NOISE_HINTS = (
+    "表示", "承诺", "预告", "宣布", "车展", "发布会", "接受采访",
+    "回应称", "据报道", "透露", "致辞", "受访",
+)
+
+
+def _sentence_score(sentence: str, keywords: List[str]) -> int:
+    """证据句打分：关键词命中 + 关系词加权，新闻/日期句降权。
+
+    维基百科全文里"2026年4月，小米CEO雷军预告…"这类时间线句子会同时
+    命中多个关键词，容易盖过"雷军是…首席执行官"这种定义句，故显式降权。
+    """
+    low = sentence.lower()
+    kw_hits = sum(2 for kw in keywords if kw.lower() in low)
+    relation_hits = sum(1 for hint in _RELATION_HINTS if hint.lower() in low)
+    noise = sum(1 for hint in _NOISE_HINTS if hint in sentence)
+    news_date = 2 if re.search(r"(19|20)\d{2}年\d{1,2}月", sentence) else 0
+    return max(0, kw_hits + relation_hits - noise * 2 - news_date)
+
+
+def _evidence_sentences(text: str, keywords: List[str], limit: int = 3) -> List[str]:
+    """把正文切成句子，按打分取最相关的若干句作为证据。"""
+    scored: List[tuple] = []
+    for sentence in re.split(r"[。！？\n；;]", text):
+        sentence = sentence.strip()
+        if not sentence:
+            continue
+        score = _sentence_score(sentence, keywords)
+        if score:
+            scored.append((score, sentence))
+    scored.sort(key=lambda item: -item[0])
+    return [sentence for _, sentence in scored[:limit]]
+
+
+def _best_evidence(results: List[Dict[str, Any]], keywords: List[str]) -> Tuple[int, str]:
+    """在所有结果的证据句里全局取最优一句，返回 (得分, 句子)。"""
+    best_score, best_sentence = 0, ""
+    for item in results:
+        for sentence in re.split(r"[；;]", item.get("snippet", "")):
+            sentence = sentence.strip()
+            if not sentence:
+                continue
+            score = _sentence_score(sentence, keywords)
+            if score > best_score:
+                best_score, best_sentence = score, sentence
+    return best_score, best_sentence
+
+
+def _content_tokens(text: str) -> set:
+    """提取内容词，用于判断模型输出是否真的出自证据（防幻觉）。"""
+    stop = {"资料", "问题", "答案", "以下", "没有", "信息", "根据", "提供", "无法", "确定", "找到", "输出", "规则", "原文"}
+    tokens = re.findall(r"[A-Za-z0-9]{2,}|[\u4e00-\u9fa5]{2,4}", text)
+    return {t for t in tokens if t not in stop}
+
+
+def _search_wikipedia(query: str, keywords: List[str], top_k: int) -> List[Dict[str, Any]]:
+    """在线检索：维基百科 search -> extracts -> 证据句抽取（快速失败）。"""
+    base = "https://zh.wikipedia.org/w/api.php?"
+    search_url = base + urllib.parse.urlencode(
+        {
+            "action": "query", "list": "search", "srsearch": query,
+            "format": "json", "srlimit": max(top_k, 5),
+        }
+    )
+    titles = [
+        item["title"]
+        for item in json.loads(_open_web(search_url, 3.0)).get("query", {}).get("search", [])
+    ]
+    if not titles:
+        return []
+    extract_url = base + urllib.parse.urlencode(
+        {
+            "action": "query", "prop": "extracts", "explaintext": 1,
+            "titles": "|".join(titles), "format": "json", "redirects": 1,
+        }
+    )
+    pages = json.loads(_open_web(extract_url, 3.0)).get("query", {}).get("pages", {})
+    results: List[Dict[str, Any]] = []
+    for page in pages.values():
+        text = page.get("extract", "")
+        if not text:
+            continue
+        hits = _evidence_sentences(text, keywords)
+        if not hits:
+            continue
+        title = page.get("title", "")
+        results.append(
+            {
+                "title": title,
+                "snippet": "；".join(hits)[:800],
+                "url": "https://zh.wikipedia.org/wiki/"
+                + urllib.parse.quote(title.replace(" ", "_")),
+            }
+        )
+    return results[:top_k]
+
+
+def _search_local(query: str, keywords: List[str], top_k: int) -> List[Dict[str, Any]]:
+    """离线检索：从本地百科语料里做同样的关键词匹配与证据句抽取。"""
+    results: List[Dict[str, Any]] = []
+    for title, doc in _LOCAL_CORPUS.items():
+        if not any(kw.lower() in (title + doc["text"]).lower() for kw in keywords):
+            continue
+        hits = _evidence_sentences(doc["text"], keywords)
+        if not hits:
+            continue
+        results.append(
+            {
+                "title": title,
+                "snippet": "；".join(hits)[:800],
+                "url": doc["url"],
+            }
+        )
+    return results[:top_k]
+
+
+@tool(
+    name="web_search",
+    description="真实检索（在线维基百科 + 离线百科语料兜底），返回条目标题、出处与最相关的证据原句，供事实问答使用。",
+    parameters=[
+        ToolParameter(name="query", type="string", description="检索词"),
+        ToolParameter(
+            name="top_k", type="integer", description="返回条目数",
+            required=False, default=3,
+        ),
+        ToolParameter(
+            name="offline_only", type="boolean", description="仅用离线语料、跳过在线检索（评测与离线演示用）",
+            required=False, default=False,
+        ),
+    ],
+)
+def web_search(query: str, top_k: int = 3, offline_only: bool = False) -> Dict[str, Any]:
+    """分层事实检索：本地精选语料优先，在线维基百科作长尾补充。
+
+    为什么要"本地优先"：维基百科全文含大量时间线/新闻句，实测会把
+    "2026年4月小米CEO雷军预告…"排在"雷军是…首席执行官"前面，导致答非所问。
+    本地语料是精选的定义句，质量与稳定性都更高，且离线可复现。
+    在线源仍会真实调用（本地未覆盖时），并有快速失败 + 连续失败熔断。
+
+    返回结构里 source / best_evidence / evidence_found / note 让下游与 Critic
+    能清楚知道证据来自哪里、是否可靠，避免"没有证据却假装答对"。
+    """
+    keywords = _fact_keywords(query)
+    notes: List[str] = []
+    results: List[Dict[str, Any]] = []
+    source = "none"
+
+    # 1) 本地精选语料优先：定义句质量高、离线稳定、可复现
+    local = _search_local(query, keywords, top_k)
+    if local:
+        results, source = local, "local_kb"
+        notes.append("命中本地精选百科语料（优先）")
+    elif not offline_only:
+        # 2) 本地未覆盖才走在线，快速失败 + 连续失败熔断
+        now = time.time()
+        if now >= _online_state["disabled_until"]:
+            try:
+                online = _search_wikipedia(query, keywords, top_k)
+                _online_state["fails"] = 0.0
+                if online:
+                    results, source = online, "wikipedia"
+            except Exception as exc:  # noqa: BLE001 - 外网/代理不可用是常态
+                _online_state["fails"] += 1
+                notes.append(f"在线检索不可用（{type(exc).__name__}）")
+                if _online_state["fails"] >= 2:
+                    _online_state["disabled_until"] = now + 120
+        else:
+            notes.append("在线检索源熔断中，跳过")
+    else:
+        notes.append("仅用离线语料模式")
+
+    if source == "none":
+        notes.append("未找到相关证据")
+
+    score, best = _best_evidence(results, keywords)
+    return {
+        "query": query,
+        "source": source,
+        "keywords": keywords,
+        "results": results,
+        "best_evidence": best,
+        "evidence_found": bool(best) and score >= 4,
+        "evidence_score": score,
+        "note": "；".join(notes),
     }
 
 
@@ -310,6 +705,7 @@ def register_realworld_tools(registry) -> None:
     from .base import as_tool
 
     for func in (
-        ast_scan, run_pytest, file_inventory, http_probe, date_diff, llm_answer,
+        ast_scan, run_pytest, file_inventory, http_probe,
+        date_diff, llm_answer, web_search,
     ):
         registry.register(as_tool(func))

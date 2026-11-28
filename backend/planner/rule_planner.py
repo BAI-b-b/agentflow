@@ -125,6 +125,36 @@ class RulePlanner:
                 )
             )
 
+        # 意图 5：事实问答（真实检索 → 基于证据回答，避免小模型凭空编造）
+        available = {tool.name for tool in self.registry.list_tools()}
+        if (
+            re.search(r"是谁|是什么|谁是|哪个|哪一年|何时|在哪", text)
+            and not any(node.tool == "mock_search" for node in nodes)
+            and {"web_search", "llm_answer"}.issubset(available)
+        ):
+            # 去掉疑问词再检索，避免"小米CEO是谁"这种整句拉低检索命中率
+            query = self._extract_quoted(text) or " ".join(
+                re.sub(
+                    r"是谁|是什么|谁是|哪个|哪一年|何时|在哪|请问|到底|呢|吗|\?|？",
+                    " ", text,
+                ).split()
+            )
+            nodes.append(
+                TaskNode(
+                    id="t_search",
+                    tool="web_search",
+                    params={"query": query, "top_k": 3},
+                )
+            )
+            nodes.append(
+                TaskNode(
+                    id="t_answer",
+                    tool="llm_answer",
+                    params={"question": text, "evidence": "{{t_search.output}}"},
+                    depends_on=["t_search"],
+                )
+            )
+
         # 兜底：本机 Ollama 可用则用真实模型回答，否则退回 mock
         if not nodes:
             use_real = self._use_real_llm_fallback

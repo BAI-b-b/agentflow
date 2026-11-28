@@ -197,6 +197,18 @@ class CriticAgent:
         if echo:
             reasons.append(echo)
 
+        # 事实问答没拿到可靠证据：说明任务没完成，不能判 PASS 假装答对
+        for r in result.task_results:
+            if (
+                r.task_id == "t_answer"
+                and r.status == TaskStatus.SUCCEEDED
+                and isinstance(r.output, dict)
+                and r.output.get("grounded") is False
+                and "未找到可靠证据" in str(r.output.get("answer", ""))
+            ):
+                reasons.append(f"{r.task_id}: 检索源未找到可靠证据，事实问答未完成")
+                break
+
         for rule in self.rules:
             reason = rule(result)
             if reason:

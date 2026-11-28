@@ -76,3 +76,63 @@ def test_date_diff_tool():
     assert out2["target"] == "2030-01-01"
     with pytest.raises(ValueError):
         as_tool(date_diff).callable("不知道什么时候")
+
+
+def test_web_search_local_kb():
+    """离线语料确定性命中：证据句能直接回答问题，不依赖外网。"""
+    from backend.tools.realworld import web_search
+
+    out = as_tool(web_search).callable("小米CEO", offline_only=True)
+    assert out["source"] == "local_kb"
+    assert out["evidence_found"] is True
+    assert "雷军" in out["best_evidence"]
+    assert "首席执行官" in out["best_evidence"]
+    assert out["results"][0]["url"].startswith("https://")
+
+
+def test_web_search_no_evidence():
+    """没有证据时明确标记，不假装答对。"""
+    from backend.tools.realworld import web_search
+
+    out = as_tool(web_search).callable("不存在的东西xyz是谁", offline_only=True)
+    assert out["source"] == "none"
+    assert out["evidence_found"] is False
+    assert out["best_evidence"] == ""
+
+
+def test_evidence_sentences_downweight_news():
+    """新闻/时间线句降权后，定义句才能排到最前。"""
+    from backend.tools.realworld import _evidence_sentences, _fact_keywords
+
+    keywords = _fact_keywords("小米CEO是谁")
+    text = (
+        "2026年4月，小米CEO雷军在当年北京车展上预告了小米YU7 GT的一些信息。"
+        "雷军是小米集团的创始人、董事长兼首席执行官（CEO）。"
+    )
+    hits = _evidence_sentences(text, keywords)
+    assert hits
+    assert "首席执行官" in hits[0]
+    assert "YU7" not in hits[0]
+
+
+def test_coerce_evidence_literal():
+    """工作流用 str(dict) 注入证据，必须能还原成 dict；纯文本也兼容。"""
+    from backend.tools.realworld import _coerce_evidence
+
+    ev = {"source": "local_kb", "best_evidence": "雷军是小米CEO", "evidence_found": True}
+    back = _coerce_evidence(str(ev))
+    assert back["source"] == "local_kb"
+    assert back["evidence_found"] is True
+    assert _coerce_evidence("雷军是小米CEO")["best_evidence"] == "雷军是小米CEO"
+
+
+def test_llm_answer_no_evidence():
+    """没有可靠证据时不调用模型，诚实拒绝，grounded=False。"""
+    from backend.tools.realworld import llm_answer
+
+    out = as_tool(llm_answer).callable(
+        "某冷门问题", evidence={"evidence_found": False, "best_evidence": ""}
+    )
+    assert "未找到可靠证据" in out["answer"]
+    assert out["grounded"] is False
+    assert out["elapsed_ms"] == 0

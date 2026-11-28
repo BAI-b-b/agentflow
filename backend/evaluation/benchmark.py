@@ -232,6 +232,26 @@ DEFAULT_CASES: List[EvalCase] = [
         params={"target": "不知道什么时候"},
         expect_error=True,
     ),
+
+    # --- web_search：离线可复现的真实检索（不依赖外网状态）---
+    EvalCase(
+        name="web_search_local_kb",
+        tool="web_search",
+        params={"query": "小米CEO", "offline_only": True},
+        expect_fields={"source": "local_kb", "evidence_found": True},
+    ),
+    EvalCase(
+        name="web_search_best_evidence",
+        tool="web_search",
+        params={"query": "小米CEO是谁", "offline_only": True},
+        expect_contains="雷军",
+    ),
+    EvalCase(
+        name="web_search_no_evidence",
+        tool="web_search",
+        params={"query": "不存在的东西xyz是谁", "offline_only": True},
+        expect_fields={"source": "none", "evidence_found": False},
+    ),
 ]
 
 
