@@ -61,7 +61,7 @@ curl localhost:8000/api/v1/history
 curl localhost:8000/api/v1/history/stats/summary
 ```
 
-跑测试：`pytest -q`（17 个，全过）。
+跑测试：`pytest -q`（20 个，全过）。工具评测集 24 个用例全过（算术 / 文本 / JSON / 检索 / 真实工具，含预期报错路径），`GET /api/v1/evaluation` 返回总体与分工具通过率。
 
 ## 要不要接 LLM
 
@@ -83,6 +83,8 @@ LLM 输出解析失败会自动降级回规则规划器——线上不能因为�
 
 `LangChainPlanner` 用 `ChatPromptTemplate | llm | StrOutputParser` 的 LCEL 写法。**已在本机 Ollama + deepseek-r1:1.5b 上做过真实调用验证**：能解析出 calculator + text_stats + 依赖节点，端到端得到正确结果；实测连续 3 次里 2 次全通过、1 次因小模型规划出错误参数而失败（Critic 会标出失败节点）。这个波动是 1.5B 模型的真实能力边界，换更大的模型会稳定得多。默认不接 LLM 正是为了避开这种不确定性。
 
+Critic 也支持同一套 LLM：配置 `AGENTFLOW_LLM_PROVIDER=ollama` 后自动启用模型复核，判断结果是否真正完成任务。已用本机 deepseek-r1:1.5b 验证，能给出中文评价（如"任务 'calc' 成功执行，计算结果正确"）。模型不可用或输出异常时自动降级为纯规则结论，规则层的失败判定不会被 LLM 推翻。
+
 ## 目录
 
 ```
@@ -93,20 +95,21 @@ backend/
                 builtin（算术、文本、检索等基础工具）
                 realworld（AST 扫描、pytest、文件盘点、HTTP 探测）
   planner/      规则规划器（含中文数字解析）+ LangChain 规划器
-  agents/       Critic 质量复核（含报告质量启发式）
+  agents/       Critic（规则硬约束 + 可选 LLM 复核 + 自动降级）
+  evaluation/   工具评测集（24 例，含异常路径与分工具统计）
   storage.py    SQLite 执行历史
   api/          FastAPI 路由
 apps/
   repo_doctor.py   仓库体检应用（完整 DAG 示例）
-frontend/        React 界面（含执行历史页）
-tests/           17 个测试
+frontend/        React 界面（执行历史、评测分工具统计、Critic 结果展示）
+tests/           20 个测试
 ```
 
 ## 设计取舍与边界
 
 以下不是没做完，是权衡之后的主动选择，写清楚省得误解：
 
-- **Critic 用规则式，不默认接 LLM**。确定性检查（失败节点、空输出、报告结构与长度）稳定、可测、零成本。需要主观评价时，可以按相同签名注入一个 LLM 评审 callable，`CriticAgent(rules=[...])` 已经留好扩展点。默认不接是为了让核心链路离线可跑、结果可复现。
+- **Critic 是「规则硬约束 + 可选 LLM 复核」**。规则层检查失败节点、空输出、报告结构与长度，稳定可测零成本；配置 LLM 后追加一次模型复核，判断结果是否真正完成任务。规则失败不会被 LLM 推翻，LLM 不可用或输出异常时自动降级。默认不接 LLM 是为了让核心链路离线可跑、结果可复现。
 - **并发用 asyncio 信号量，不上 Redis/Celery**。当前规模单机足够，多机分布式队列是另一层复杂度，没有为"可能用到"提前引入。真到了那一步，`backend/engine/scheduler.py` 的接口可以直接换成 Celery backend。
 - **规则规划器覆盖常见表达，不追求通用语义理解**。已支持中文数字和口语化运算（"三点五乘以二"→`3.5*2`、`十除以二`→`10/2`），但没有做通用 NLU——那应该交给 LLM，配置 `AGENTFLOW_LLM_PROVIDER` 即可切换到 LangChain 规划器，并有失败降级。
 - **LLM 规划器默认关闭**。已用本地 Ollama + deepseek-r1:1.5b 真实调用验证（见上节），但小模型输出有波动，所以默认仍用规则规划器保证稳定。想开启按上节配置即可，失败会自动降级。

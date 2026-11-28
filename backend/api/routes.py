@@ -50,13 +50,13 @@ def create_router(
     benchmark: Benchmark,
     registry: ToolRegistry,
     history: HistoryStore,
+    critic: CriticAgent,
 ) -> APIRouter:
     """工厂函数：注入依赖，返回配置好的路由。
 
-    registry / history 独立传入，避免与 planner 实现耦合。
+    registry / history / critic 独立传入，避免与 planner 实现耦合。
     """
     router = APIRouter(prefix="/api/v1", tags=["AgentFlow"])
-    critic = CriticAgent()
 
     @router.get("/tools", summary="列出可用工具")
     async def list_tools() -> List[Dict[str, Any]]:
@@ -74,7 +74,7 @@ def create_router(
         workflow = planner.plan(request.instruction, request.context)
         engine.scheduler.clear_logs()
         result = await engine.execute(workflow)
-        verdict = critic.review(result)
+        verdict = await critic.areview(result)
         history.save(
             workflow,
             result,
@@ -101,7 +101,7 @@ def create_router(
         try:
             engine.scheduler.clear_logs()
             result = await engine.execute(workflow)
-            verdict = critic.review(result)
+            verdict = await critic.areview(result)
             history.save(workflow, result, verdict=verdict.to_dict())
             return {
                 "workflow": workflow.model_dump(mode="json"),

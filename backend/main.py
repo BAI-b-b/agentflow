@@ -12,6 +12,7 @@ from __future__ import annotations
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
+from .agents.critic import CriticAgent, build_llm_reviewer
 from .api.routes import create_router
 from .config import settings
 from .engine.workflow import WorkflowEngine
@@ -38,6 +39,19 @@ def _try_build_langchain_planner(fallback: RulePlanner, registry):
     return fallback
 
 
+def _try_build_critic() -> CriticAgent:
+    """配置 LLM 时启用模型复核；任何异常都降级为纯规则 Critic。"""
+    reviewer = None
+    if settings.llm_provider:
+        try:
+            llm = _build_llm()
+            if llm is not None:
+                reviewer = build_llm_reviewer(llm)
+        except Exception:  # noqa: BLE001 - 模型不可用不应影响服务启动
+            reviewer = None
+    return CriticAgent(llm_reviewer=reviewer)
+
+
 def create_app() -> FastAPI:
     """应用工厂。"""
     # 1. 装配核心依赖
@@ -48,6 +62,7 @@ def create_app() -> FastAPI:
     planner = _try_build_langchain_planner(base_planner, registry)
     benchmark = Benchmark(registry)
     history = HistoryStore(db_path=settings.db_path)
+    critic = _try_build_critic()
 
     # 2. 创建应用
     app = FastAPI(
@@ -69,12 +84,13 @@ def create_app() -> FastAPI:
         return {"status": "ok", "version": settings.app_version}
 
     # 3. 注册业务路由（依赖通过闭包注入）
-    app.include_router(create_router(engine, planner, benchmark, registry, history))
+    app.include_router(create_router(engine, planner, benchmark, registry, history, critic))
 
     # 4. 暴露依赖，便于测试
     app.state.registry = registry
     app.state.engine = engine
     app.state.planner = planner
+    app.state.critic = critic
     return app
 
 

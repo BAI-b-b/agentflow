@@ -127,3 +127,76 @@ def test_critic_report_quality():
     result.task_results[-1].output = {"markdown": "# 体检报告\n\n" + "内容" * 60}
     verdict2 = CriticAgent(min_report_chars=80).review(result)
     assert verdict2.passed is True
+
+
+def test_critic_llm_merge_and_degrade():
+    """LLM 通过/否决/异常降级：异常一律回落到规则结论。"""
+    import asyncio
+
+    from backend.agents.critic import CriticAgent, ReviewVerdict
+    from backend.models import TaskResult, WorkflowResult
+
+    result = WorkflowResult(
+        workflow_id="wf_llm",
+        status=TaskStatus.SUCCEEDED,
+        task_results=[
+            TaskResult(
+                task_id="t", status=TaskStatus.SUCCEEDED,
+                output={"value": 42}, elapsed_ms=1.0,
+            )
+        ],
+        elapsed_ms=1.0,
+    )
+
+    async def approve(_):
+        return ReviewVerdict(passed=True)
+
+    async def reject(_):
+        return ReviewVerdict(passed=False, reasons=["报告太空洞"])
+
+    async def broken(_):
+        raise RuntimeError("LLM 不可用")
+
+    ok = asyncio.run(CriticAgent(llm_reviewer=approve).areview(result))
+    assert ok.passed is True
+
+    no = asyncio.run(CriticAgent(llm_reviewer=reject).areview(result))
+    assert no.passed is False
+    assert any("LLM: 报告太空洞" in r for r in no.reasons)
+
+    degraded = asyncio.run(CriticAgent(llm_reviewer=broken).areview(result))
+    assert degraded.passed is True  # 异常降级，规则层判定通过
+
+
+def test_critic_rule_failure_not_overridden_by_llm():
+    """规则层的失败是硬约束，LLM 不能把它翻成通过。"""
+    import asyncio
+
+    from backend.agents.critic import CriticAgent, ReviewVerdict
+    from backend.models import TaskResult, WorkflowResult
+
+    result = WorkflowResult(
+        workflow_id="wf_hard",
+        status=TaskStatus.FAILED,
+        task_results=[TaskResult(task_id="bad", status=TaskStatus.FAILED, error="boom")],
+    )
+
+    async def approve(_):
+        return ReviewVerdict(passed=True)
+
+    verdict = asyncio.run(CriticAgent(llm_reviewer=approve).areview(result))
+    assert verdict.passed is False
+    assert any("失败节点" in r for r in verdict.reasons)
+
+
+def test_critic_parse_llm_json():
+    """LLM 输出常带代码块包裹或前后废话，解析器要能兜住。"""
+    from backend.agents.critic import _parse_json
+
+    assert _parse_json('```json\n{"passed": true, "reasons": []}\n```') == {
+        "passed": True, "reasons": [],
+    }
+    assert _parse_json('结论：{"passed": false, "reasons": ["x"]} 以上') == {
+        "passed": False, "reasons": ["x"],
+    }
+    assert _parse_json("not json") is None
