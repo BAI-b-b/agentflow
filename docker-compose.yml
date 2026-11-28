@@ -1,0 +1,33 @@
+version: '3.9'
+
+services:
+  api:
+    build: .
+    container_name: agentflow-api
+    ports:
+      - "8000:8000"
+    environment:
+      AGENTFLOW_APP_NAME: AgentFlow
+      AGENTFLOW_MAX_CONCURRENCY: "5"
+      # 可选：配置 LLM 启用 LangChain 规划器
+      # AGENTFLOW_LLM_PROVIDER: openai
+      # AGENTFLOW_LLM_MODEL: gpt-4o-mini
+      # OPENAI_API_KEY: ${OPENAI_API_KEY}
+      # 可选：Redis 任务队列（预留）
+      REDIS_URL: redis://redis:6379/0
+    depends_on:
+      - redis
+    restart: unless-stopped
+
+  redis:
+    image: redis:7-alpine
+    container_name: agentflow-redis
+    ports:
+      - "6379:6379"
+    command: redis-server --appendonly yes
+    volumes:
+      - redis-data:/data
+    restart: unless-stopped
+
+volumes:
+  redis-data:
