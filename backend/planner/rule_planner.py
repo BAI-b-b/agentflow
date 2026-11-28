@@ -7,6 +7,7 @@
 
 算术意图额外支持中文数字与口语化运算表达（如"三点五乘以二"），
 在没有 LLM 的情况下也能理解常见的自然语言算式。
+另支持日期倒计时意图（如"距离2027年还有多久"），交给 date_diff 真实计算。
 """
 
 from __future__ import annotations
@@ -88,6 +89,18 @@ class RulePlanner:
                 )
             )
 
+        # 意图 4：日期倒计时（距离某日期还有多久）
+        if re.search(r"距离|还有多久|还有多少天|还有几天|倒计时", text) and re.search(
+            r"\d{4}\s*年|\d{4}-\d{1,2}-\d{1,2}|\d{1,2}\s*月", text
+        ):
+            nodes.append(
+                TaskNode(
+                    id="t_date",
+                    tool="date_diff",
+                    params={"target": self._extract_date_target(text)},
+                )
+            )
+
         # 兜底：至少生成一个 mock_llm 节点，保证任意指令可执行
         if not nodes:
             nodes.append(
@@ -104,6 +117,21 @@ class RulePlanner:
             description=instruction,
             nodes=nodes,
         )
+
+    @staticmethod
+    def _extract_date_target(text: str) -> str:
+        """从倒计时指令里提取目标日期文本。"""
+        patterns = [
+            r"\d{4}\s*年\s*\d{1,2}\s*月\s*\d{1,2}\s*日?",
+            r"\d{4}[-/]\d{1,2}[-/]\d{1,2}",
+            r"\d{4}\s*年",
+            r"\d{1,2}\s*月\s*\d{1,2}\s*日?",
+        ]
+        for pattern in patterns:
+            match = re.search(pattern, text)
+            if match:
+                return match.group(0).strip()
+        return text
 
     @staticmethod
     def _extract_quoted(text: str) -> Optional[str]:

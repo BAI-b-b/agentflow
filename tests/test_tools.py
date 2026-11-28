@@ -61,3 +61,18 @@ def test_http_probe_max_bytes_validation():
     # schema 中应包含 max_bytes 参数
     params = {p.name for p in as_tool(http_probe).parameters}
     assert "max_bytes" in params
+
+
+def test_date_diff_tool():
+    """date_diff 真实计算日期差，不是回显指令。"""
+    from backend.tools.realworld import date_diff
+
+    out = as_tool(date_diff).callable("2027年")
+    assert out["target"] == "2027-01-01"
+    assert isinstance(out["days"], int)
+    assert "距离" in out["description"] or "已过去" in out["description"]
+
+    out2 = as_tool(date_diff).callable("2030-01-01")
+    assert out2["target"] == "2030-01-01"
+    with pytest.raises(ValueError):
+        as_tool(date_diff).callable("不知道什么时候")

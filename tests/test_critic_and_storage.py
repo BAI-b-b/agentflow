@@ -200,3 +200,32 @@ def test_critic_parse_llm_json():
         "passed": False, "reasons": ["x"],
     }
     assert _parse_json("not json") is None
+
+
+def test_rule_planner_date_countdown():
+    """日期倒计时意图应交给 date_diff，不再落入 mock_llm 兜底。"""
+    planner = RulePlanner(register_builtin_tools(ToolRegistry()))
+    nodes = planner.plan("距离2027年还有多久").nodes
+    assert len(nodes) == 1
+    assert nodes[0].tool == "date_diff"
+    assert nodes[0].params["target"] == "2027年"
+
+
+def test_critic_rejects_echo_only():
+    """兜底节点只回显指令时不能算完成，Critic 应判 FAIL。"""
+    from backend.models import TaskResult, WorkflowResult
+
+    result = WorkflowResult(
+        workflow_id="wf_echo",
+        status=TaskStatus.SUCCEEDED,
+        task_results=[
+            TaskResult(
+                task_id="t_llm",
+                status=TaskStatus.SUCCEEDED,
+                output={"text": "已处理指令：距离2027年还有多久", "tokens": 11},
+            )
+        ],
+    )
+    verdict = CriticAgent().review(result)
+    assert verdict.passed is False
+    assert any("仅回显" in r for r in verdict.reasons)

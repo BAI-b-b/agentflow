@@ -214,6 +214,24 @@ DEFAULT_CASES: List[EvalCase] = [
         params={"path": str(_PROJECT_ROOT / "backend"), "large_bytes": 1},
         expect_contains="large_files",
     ),
+    EvalCase(
+        name="date_diff_year",
+        tool="date_diff",
+        params={"target": "2027年"},
+        expect_fields={"target": "2027-01-01"},
+    ),
+    EvalCase(
+        name="date_diff_iso",
+        tool="date_diff",
+        params={"target": "2030-01-01"},
+        expect_fields={"target": "2030-01-01"},
+    ),
+    EvalCase(
+        name="date_diff_invalid_rejected",
+        tool="date_diff",
+        params={"target": "不知道什么时候"},
+        expect_error=True,
+    ),
 ]
 
 

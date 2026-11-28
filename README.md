@@ -61,7 +61,7 @@ curl localhost:8000/api/v1/history
 curl localhost:8000/api/v1/history/stats/summary
 ```
 
-跑测试：`pytest -q`（20 个，全过）。工具评测集 24 个用例全过（算术 / 文本 / JSON / 检索 / 真实工具，含预期报错路径），`GET /api/v1/evaluation` 返回总体与分工具通过率。
+跑测试：`pytest -q`（23 个，全过）。工具评测集 27 个用例全过（算术 / 文本 / JSON / 检索 / 日期倒计时 / 真实工具，含预期报错路径），`GET /api/v1/evaluation` 返回总体与分工具通过率。
 
 ## 要不要接 LLM
 
@@ -93,23 +93,23 @@ backend/
                 scheduler（并发控制、超时、指数退避重试）
   tools/        base（装饰器注册 + Schema 生成）
                 builtin（算术、文本、检索等基础工具）
-                realworld（AST 扫描、pytest、文件盘点、HTTP 探测）
-  planner/      规则规划器（含中文数字解析）+ LangChain 规划器
+                realworld（AST 扫描、pytest、文件盘点、HTTP 探测、日期倒计时）
+  planner/      规则规划器（含中文数字与日期意图解析）+ LangChain 规划器
   agents/       Critic（规则硬约束 + 可选 LLM 复核 + 自动降级）
-  evaluation/   工具评测集（24 例，含异常路径与分工具统计）
+  evaluation/   工具评测集（27 例，含异常路径与分工具统计）
   storage.py    SQLite 执行历史
   api/          FastAPI 路由
 apps/
   repo_doctor.py   仓库体检应用（完整 DAG 示例）
 frontend/        React 界面（执行历史、评测分工具统计、Critic 结果展示）
-tests/           20 个测试
+tests/           23 个测试
 ```
 
 ## 设计取舍与边界
 
 以下不是没做完，是权衡之后的主动选择，写清楚省得误解：
 
-- **Critic 是「规则硬约束 + 可选 LLM 复核」**。规则层检查失败节点、空输出、报告结构与长度，稳定可测零成本；配置 LLM 后追加一次模型复核，判断结果是否真正完成任务。规则失败不会被 LLM 推翻，LLM 不可用或输出异常时自动降级。默认不接 LLM 是为了让核心链路离线可跑、结果可复现。
+- **Critic 是「规则硬约束 + 可选 LLM 复核」**。规则层检查失败节点、空输出、报告结构与长度，还会拦下"只回显指令没干活"的兜底节点——早期版本把"距离2027年还有多久"原样包成"已处理指令"却判 PASS，现在直接 FAIL。配置 LLM 后追加一次模型复核，判断结果是否真正完成任务。规则失败不会被 LLM 推翻，LLM 不可用或输出异常时自动降级。默认不接 LLM 是为了让核心链路离线可跑、结果可复现。
 - **并发用 asyncio 信号量，不上 Redis/Celery**。当前规模单机足够，多机分布式队列是另一层复杂度，没有为"可能用到"提前引入。真到了那一步，`backend/engine/scheduler.py` 的接口可以直接换成 Celery backend。
 - **规则规划器覆盖常见表达，不追求通用语义理解**。已支持中文数字和口语化运算（"三点五乘以二"→`3.5*2`、`十除以二`→`10/2`），但没有做通用 NLU——那应该交给 LLM，配置 `AGENTFLOW_LLM_PROVIDER` 即可切换到 LangChain 规划器，并有失败降级。
 - **LLM 规划器默认关闭**。已用本地 Ollama + deepseek-r1:1.5b 真实调用验证（见上节），但小模型输出有波动，所以默认仍用规则规划器保证稳定。想开启按上节配置即可，失败会自动降级。

@@ -154,6 +154,19 @@ class CriticAgent:
                 problems.append(f"{r.task_id}: 报告是空模板")
         return "；".join(problems) if problems else None
 
+    @staticmethod
+    def _unhandled_echo_rule(result: "WorkflowResult") -> Optional[str]:
+        """兜底节点 t_llm 只回显指令，说明没有真正执行任务。"""
+        for r in result.task_results:
+            if r.task_id != "t_llm" or r.status != TaskStatus.SUCCEEDED:
+                continue
+            output = r.output
+            if isinstance(output, dict):
+                text = output.get("text", "")
+                if isinstance(text, str) and text.startswith("已处理指令："):
+                    return f"{r.task_id}: 指令未被识别，仅回显未执行真实任务"
+        return None
+
     def _rule_review(self, result: WorkflowResult) -> ReviewVerdict:
         """确定性规则复核（硬约束，同步执行）。"""
         reasons: List[str] = []
@@ -178,6 +191,11 @@ class CriticAgent:
             quality = self._report_quality_rule(result, self.min_report_chars)
             if quality:
                 reasons.append(f"报告质量: {quality}")
+
+        # 兜底节点仅回显指令：说明意图未被识别，不能算真正完成
+        echo = self._unhandled_echo_rule(result)
+        if echo:
+            reasons.append(echo)
 
         for rule in self.rules:
             reason = rule(result)

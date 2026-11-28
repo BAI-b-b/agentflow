@@ -12,11 +12,13 @@ from __future__ import annotations
 import ast
 import asyncio
 import os
+import re
 import subprocess
 import sys
 import time
 import urllib.error
 import urllib.request
+from datetime import date
 from pathlib import Path
 from typing import Any, Dict, List
 
@@ -219,9 +221,54 @@ def http_probe(url: str, timeout: float = 5.0, max_bytes: int = 65536) -> Dict[s
         return {"url": url, "status": 0, "error": str(exc), "elapsed_ms": (time.perf_counter() - started) * 1000}
 
 
+@tool(
+    name="date_diff",
+    description="计算从今天到目标日期还有多少天，支持 2027年 / 2027-01-01 / 2027年1月1日 / 1月1日。",
+    parameters=[
+        ToolParameter(name="target", type="string", description="目标日期文本"),
+    ],
+)
+def date_diff(target: str) -> Dict[str, Any]:
+    """真实日期差计算：不回显指令，给出可读的倒计时结果。"""
+    today = date.today()
+    text = target.strip()
+
+    # 2027年1月1日 / 2027-01-01 / 2027/1/1
+    match = re.search(r"(\d{4})\s*[年\-/]\s*(\d{1,2})\s*[月\-/]\s*(\d{1,2})", text)
+    if match:
+        target_date = date(int(match.group(1)), int(match.group(2)), int(match.group(3)))
+    else:
+        # 2027年 / 2027
+        match = re.search(r"(\d{4})\s*年?", text)
+        if match:
+            target_date = date(int(match.group(1)), 1, 1)
+        else:
+            # 1月1日（默认今年，已过则顺延到明年）
+            match = re.search(r"(\d{1,2})\s*月\s*(\d{1,2})\s*日?", text)
+            if not match:
+                raise ValueError(f"无法识别日期: {target}")
+            month, day = int(match.group(1)), int(match.group(2))
+            target_date = date(today.year, month, day)
+            if target_date < today:
+                target_date = date(today.year + 1, month, day)
+
+    days = (target_date - today).days
+    return {
+        "target": target_date.isoformat(),
+        "today": today.isoformat(),
+        "days": days,
+        "description": (
+            f"距离 {target_date.isoformat()} 还有 {days} 天"
+            if days > 0
+            else f"{target_date.isoformat()} 已过去 {-days} 天" if days < 0
+            else f"就是今天：{target_date.isoformat()}"
+        ),
+    }
+
+
 def register_realworld_tools(registry) -> None:
     """把真实工具注册到注册中心。"""
     from .base import as_tool
 
-    for func in (ast_scan, run_pytest, file_inventory, http_probe):
+    for func in (ast_scan, run_pytest, file_inventory, http_probe, date_diff):
         registry.register(as_tool(func))
