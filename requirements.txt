@@ -8,10 +8,9 @@ pytest>=8.0,<9.0
 pytest-asyncio>=0.23,<1.0
 httpx>=0.27,<1.0
 
-# 可选增强：LangChain 规划器（需要时取消注释）
-# langchain-core>=0.3,<1.0
-# langchain-openai>=0.2,<1.0
-# langchain-community>=0.3,<1.0
+# 可选增强：LangChain 规划器（需要时取消注释，按需二选一）
+# langchain-openai>=0.2           # OpenAI / 兼容接口
+# langchain-ollama>=1.2           # 本地 Ollama（推荐，无需 API Key）
 
 # 单机并发已由 asyncio 信号量实现，无需 Redis/Celery 即可运行。
 # 若将来需要多机分布式任务队列，可自行引入：

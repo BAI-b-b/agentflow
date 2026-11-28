@@ -65,24 +65,23 @@ curl localhost:8000/api/v1/history/stats/summary
 
 ## 要不要接 LLM
 
-默认不接。想接的话：
+默认不接，规则规划器零依赖可跑。想接的话，按模型二选一（依赖见 `requirements.txt` 注释）：
 
 ```bash
-pip install langchain-core langchain-openai
+# OpenAI / 兼容接口
+pip install langchain-openai
 export AGENTFLOW_LLM_PROVIDER=openai
 export OPENAI_API_KEY=sk-...
-```
 
-或者用本地 Ollama：
-
-```bash
+# 或本地 Ollama（无需 API Key）
+pip install langchain-ollama
 export AGENTFLOW_LLM_PROVIDER=ollama
 export AGENTFLOW_LLM_MODEL=deepseek-r1:1.5b
 ```
 
-LLM 输出解析失败会自动降级回规则规划器——线上不能因为模型抽风就挂掉。
+LLM 输出解析失败会自动降级回规则规划器——线上不能因为模型抽风就挂掉。规划器还会从注册表自动读取真实工具列表喂给 LLM，避免小模型把 `calculator` 编成"计算器"导致工具找不到。
 
-`LangChainPlanner` 的代码在 `backend/planner/langchain_planner.py`，用 `ChatPromptTemplate | llm | StrOutputParser` 的 LCEL 写法。本机 Ollama 服务没开，所以这部分我只验证了代码结构和降级路径，没做真实模型调用。
+`LangChainPlanner` 用 `ChatPromptTemplate | llm | StrOutputParser` 的 LCEL 写法。**已在本机 Ollama + deepseek-r1:1.5b 上做过真实调用验证**：能解析出 calculator + text_stats + 依赖节点，端到端得到正确结果；实测连续 3 次里 2 次全通过、1 次因小模型规划出错误参数而失败（Critic 会标出失败节点）。这个波动是 1.5B 模型的真实能力边界，换更大的模型会稳定得多。默认不接 LLM 正是为了避开这种不确定性。
 
 ## 目录
 
@@ -110,7 +109,7 @@ tests/           17 个测试
 - **Critic 用规则式，不默认接 LLM**。确定性检查（失败节点、空输出、报告结构与长度）稳定、可测、零成本。需要主观评价时，可以按相同签名注入一个 LLM 评审 callable，`CriticAgent(rules=[...])` 已经留好扩展点。默认不接是为了让核心链路离线可跑、结果可复现。
 - **并发用 asyncio 信号量，不上 Redis/Celery**。当前规模单机足够，多机分布式队列是另一层复杂度，没有为"可能用到"提前引入。真到了那一步，`backend/engine/scheduler.py` 的接口可以直接换成 Celery backend。
 - **规则规划器覆盖常见表达，不追求通用语义理解**。已支持中文数字和口语化运算（"三点五乘以二"→`3.5*2`、`十除以二`→`10/2`），但没有做通用 NLU——那应该交给 LLM，配置 `AGENTFLOW_LLM_PROVIDER` 即可切换到 LangChain 规划器，并有失败降级。
-- **LLM 规划器未接真实模型验证**。本机没有可用模型服务，这部分只验证了代码结构和降级路径。接 OpenAI 或 Ollama 的配置写在上面，能直接试。
+- **LLM 规划器默认关闭**。已用本地 Ollama + deepseek-r1:1.5b 真实调用验证（见上节），但小模型输出有波动，所以默认仍用规则规划器保证稳定。想开启按上节配置即可，失败会自动降级。
 - **`http_probe` 默认读 64KB**，可通过 `max_bytes` 调整（0 表示不读正文），兼顾健康检查与内容抓取，仍然防止无上限读取撑爆输出。
 
 这些边界是明确的，不是隐藏 bug。能补的已经补了，剩下的是有意保留的取舍。

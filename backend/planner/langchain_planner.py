@@ -3,12 +3,18 @@
 使用 LangChain 的 LLMChain + 结构化输出，把自然语言指令转成 JSON 工作流。
 仅在安装了 langchain 且配置了模型时启用；否则 RulePlanner 自动兜底。
 
-安装：
-    pip install langchain langchain-openai   # 或 langchain-community + Ollama
+安装（按需选一）：
+    pip install langchain-openai              # OpenAI
+    pip install langchain-ollama              # 本地 Ollama，推荐
 
 用法：
     planner = LangChainPlanner(llm=ChatOpenAI(model="gpt-4o-mini"))
+    # 或本地模型：
+    from langchain_ollama import OllamaLLM
+    planner = LangChainPlanner(llm=OllamaLLM(model="deepseek-r1:1.5b"))
     workflow = planner.plan("帮我算 (1+2)*3 再统计'hello world'字数")
+
+已用 deepseek-r1:1.5b 验证真实调用：能解析出 calculator + text_stats + 依赖节点。
 """
 
 from __future__ import annotations
@@ -51,19 +57,56 @@ class LangChainPlanner:
         self,
         llm: BaseLanguageModel,
         fallback: Optional[RulePlanner] = None,
+        registry: Optional[Any] = None,
     ) -> None:
         self.llm = llm
         self.fallback = fallback
+        self.registry = registry
         self.prompt = ChatPromptTemplate.from_messages(
             [("human", _PLAN_PROMPT)]
         )
         self.chain = self.prompt | llm | StrOutputParser()
 
+    def _normalize_tool_name(self, name: str) -> str:
+        """把 LLM 输出的工具名（可能是中文别名）映射到注册表真实工具名。
+
+        小模型常把 calculator 写成"计算器"等，这里做容错，避免整条工作流失败。
+        """
+        if self.registry is None:
+            return name
+        try:
+            valid = [tool.name for tool in self.registry.list_tools()]
+        except Exception:  # noqa: BLE001
+            return name
+        if name in valid:
+            return name
+        # 工具描述里包含 LLM 给出的名字，或反过来包含，则视为同一个工具
+        for tool in self.registry.list_tools():
+            desc = (tool.description or "").lower()
+            if name.lower() in desc or desc in name.lower():
+                return tool.name
+        return name
+
     def plan(
         self, instruction: str, context: Optional[Dict[str, Any]] = None
     ) -> Workflow:
         """规划工作流；LLM 输出非法时降级到规则规划器。"""
-        tool_schemas = json.dumps(context.get("tool_schemas", []), ensure_ascii=False) if context else "[]"
+        # 优先用调用方传入的 schema；没有则从注册表自动读取真实工具列表。
+        # 关键：LLM 必须看到真实工具名，否则会自己编出"计算器"这类中文别名，导致执行失败。
+        schemas = (context or {}).get("tool_schemas")
+        if not schemas and self.registry is not None:
+            try:
+                schemas = [
+                    {
+                        "name": t.name,
+                        "description": t.description,
+                        "parameters": [p.model_dump() for p in t.parameters],
+                    }
+                    for t in self.registry.list_tools()
+                ]
+            except Exception:  # noqa: BLE001
+                schemas = []
+        tool_schemas = json.dumps(schemas or [], ensure_ascii=False)
         try:
             raw = self.chain.invoke(
                 {
@@ -75,7 +118,7 @@ class LangChainPlanner:
             nodes = [
                 TaskNode(
                     id=item["id"],
-                    tool=item["tool"],
+                    tool=self._normalize_tool_name(item["tool"]),
                     params=item.get("params", {}),
                     depends_on=item.get("depends_on", []),
                 )

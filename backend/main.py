@@ -23,7 +23,7 @@ from .tools.realworld import register_realworld_tools
 from .storage import HistoryStore
 
 
-def _try_build_langchain_planner(fallback: RulePlanner):
+def _try_build_langchain_planner(fallback: RulePlanner, registry):
     """可选：配置 LLM 后升级为 LangChain 规划器，失败则保持规则规划器。"""
     if not settings.llm_provider:
         return fallback
@@ -32,7 +32,7 @@ def _try_build_langchain_planner(fallback: RulePlanner):
 
         llm = _build_llm()
         if llm is not None:
-            return LangChainPlanner(llm=llm, fallback=fallback)
+            return LangChainPlanner(llm=llm, fallback=fallback, registry=registry)
     except ImportError:
         pass
     return fallback
@@ -45,7 +45,7 @@ def create_app() -> FastAPI:
     register_realworld_tools(registry)
     engine = WorkflowEngine(registry, max_concurrency=settings.max_concurrency)
     base_planner = RulePlanner(registry)
-    planner = _try_build_langchain_planner(base_planner)
+    planner = _try_build_langchain_planner(base_planner, registry)
     benchmark = Benchmark(registry)
     history = HistoryStore(db_path=settings.db_path)
 
@@ -89,9 +89,9 @@ def _build_llm():  # pragma: no cover - 需要外部依赖
             temperature=0,
         )
     if settings.llm_provider == "ollama":
-        from langchain_community.llms import Ollama
+        from langchain_ollama import OllamaLLM
 
-        return Ollama(model=settings.llm_model)
+        return OllamaLLM(model=settings.llm_model, temperature=0)
     return None
 
 
