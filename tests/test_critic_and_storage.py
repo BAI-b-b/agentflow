@@ -211,6 +211,20 @@ def test_rule_planner_date_countdown():
     assert nodes[0].params["target"] == "2027年"
 
 
+def test_rule_planner_fallback_strategy():
+    """兜底策略可控：强制 mock 或强制真实 LLM，不依赖本机探测结果。"""
+    from backend.tools.realworld import register_realworld_tools
+
+    registry = register_builtin_tools(ToolRegistry())
+    register_realworld_tools(registry)
+
+    off = RulePlanner(registry, use_real_llm_fallback=False)
+    assert off.plan("小米CEO是谁").nodes[0].tool == "mock_llm"
+
+    on = RulePlanner(registry, use_real_llm_fallback=True)
+    assert on.plan("小米CEO是谁").nodes[0].tool == "llm_answer"
+
+
 def test_critic_rejects_echo_only():
     """兜底节点只回显指令时不能算完成，Critic 应判 FAIL。"""
     from backend.models import TaskResult, WorkflowResult

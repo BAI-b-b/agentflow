@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import ast
 import asyncio
+import json
 import os
 import re
 import subprocess
@@ -266,9 +267,49 @@ def date_diff(target: str) -> Dict[str, Any]:
     }
 
 
+@tool(
+    name="llm_answer",
+    description="用本机 Ollama 模型回答自然语言问题（需 Ollama 服务在 11434 端口运行）。",
+    parameters=[
+        ToolParameter(name="question", type="string", description="问题文本"),
+        ToolParameter(
+            name="model", type="string", description="Ollama 模型名",
+            required=False, default="deepseek-r1:1.5b",
+        ),
+    ],
+)
+def llm_answer(question: str, model: str = "deepseek-r1:1.5b") -> Dict[str, Any]:
+    """本机 Ollama 真实推理：兜底回答规则未覆盖的自然语言问题。"""
+    payload = json.dumps(
+        {"model": model, "prompt": f"请简洁准确地回答问题：{question}", "stream": False},
+        ensure_ascii=False,
+    ).encode("utf-8")
+    request = urllib.request.Request(
+        "http://127.0.0.1:11434/api/generate",
+        data=payload,
+        headers={"Content-Type": "application/json"},
+    )
+    started = time.perf_counter()
+    # 绕过环境变量代理，直连本机 Ollama
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        with opener.open(request, timeout=60) as resp:
+            data = json.load(resp)
+    except Exception as exc:  # noqa: BLE001
+        raise RuntimeError(f"Ollama 调用失败: {exc}") from exc
+    return {
+        "question": question,
+        "answer": (data.get("response") or "").strip(),
+        "model": model,
+        "elapsed_ms": round((time.perf_counter() - started) * 1000, 1),
+    }
+
+
 def register_realworld_tools(registry) -> None:
     """把真实工具注册到注册中心。"""
     from .base import as_tool
 
-    for func in (ast_scan, run_pytest, file_inventory, http_probe, date_diff):
+    for func in (
+        ast_scan, run_pytest, file_inventory, http_probe, date_diff, llm_answer,
+    ):
         registry.register(as_tool(func))

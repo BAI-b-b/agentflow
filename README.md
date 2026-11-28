@@ -61,7 +61,7 @@ curl localhost:8000/api/v1/history
 curl localhost:8000/api/v1/history/stats/summary
 ```
 
-跑测试：`pytest -q`（23 个，全过）。工具评测集 27 个用例全过（算术 / 文本 / JSON / 检索 / 日期倒计时 / 真实工具，含预期报错路径），`GET /api/v1/evaluation` 返回总体与分工具通过率。
+跑测试：`pytest -q`（24 个，全过）。工具评测集 27 个用例全过（算术 / 文本 / JSON / 检索 / 日期倒计时 / 真实工具，含预期报错路径），`GET /api/v1/evaluation` 返回总体与分工具通过率。
 
 ## 要不要接 LLM
 
@@ -85,6 +85,10 @@ LLM 输出解析失败会自动降级回规则规划器——线上不能因为�
 
 Critic 也支持同一套 LLM：配置 `AGENTFLOW_LLM_PROVIDER=ollama` 后自动启用模型复核，判断结果是否真正完成任务。已用本机 deepseek-r1:1.5b 验证，能给出中文评价（如"任务 'calc' 成功执行，计算结果正确"）。模型不可用或输出异常时自动降级为纯规则结论，规则层的失败判定不会被 LLM 推翻。
 
+**未识别意图的兜底策略**：规则规划器遇到无法识别的开放问题（如"小米CEO是谁"），会探测本机 Ollama——可用则调用 `llm_answer` 真实推理，不可用则退回 `mock_llm`（Critic 会判"仅回显"FAIL，不假装完成）。探测结果进程内缓存，可用 `RulePlanner(registry, use_real_llm_fallback=False)` 强制离线模式。
+
+这里有个必须说清的边界：**1.5B 模型的知识并不可靠**。实测"小米CEO是谁"它会幻觉出错误人名并编造履历。项目把确定性任务（算术、日期倒计时、文本统计、文件扫描）交给确定性工具，只有开放问题才交给模型——这是有意的分工。需要准确事实问答时，应换更大的模型或接真实检索源。
+
 ## 目录
 
 ```
@@ -93,8 +97,8 @@ backend/
                 scheduler（并发控制、超时、指数退避重试）
   tools/        base（装饰器注册 + Schema 生成）
                 builtin（算术、文本、检索等基础工具）
-                realworld（AST 扫描、pytest、文件盘点、HTTP 探测、日期倒计时）
-  planner/      规则规划器（含中文数字与日期意图解析）+ LangChain 规划器
+                realworld（AST 扫描、pytest、文件盘点、HTTP 探测、日期倒计时、Ollama 问答兜底）
+  planner/      规则规划器（中文数字、日期意图、Ollama 自动探测兜底）+ LangChain 规划器
   agents/       Critic（规则硬约束 + 可选 LLM 复核 + 自动降级）
   evaluation/   工具评测集（27 例，含异常路径与分工具统计）
   storage.py    SQLite 执行历史
@@ -102,7 +106,7 @@ backend/
 apps/
   repo_doctor.py   仓库体检应用（完整 DAG 示例）
 frontend/        React 界面（执行历史、评测分工具统计、Critic 结果展示）
-tests/           23 个测试
+tests/           24 个测试
 ```
 
 ## 设计取舍与边界

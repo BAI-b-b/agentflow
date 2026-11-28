@@ -13,7 +13,9 @@
 from __future__ import annotations
 
 import re
+import urllib.request
 import uuid
+from functools import lru_cache
 from typing import Any, Dict, List, Optional, Tuple
 
 from ..models import TaskNode, Workflow
@@ -38,8 +40,30 @@ _OP_WORDS = [
 class RulePlanner:
     """基于关键词模板的任务规划器。"""
 
-    def __init__(self, registry: ToolRegistry) -> None:
+    def __init__(
+        self,
+        registry: ToolRegistry,
+        use_real_llm_fallback: Optional[bool] = None,
+    ) -> None:
+        """
+        use_real_llm_fallback:
+            None  = 自动探测本机 Ollama，可用则用真实模型兜底
+            True  = 强制真实模型兜底
+            False = 强制 mock 兜底（离线可复现，测试用）
+        """
         self.registry = registry
+        self._use_real_llm_fallback = use_real_llm_fallback
+
+    @staticmethod
+    @lru_cache(maxsize=1)
+    def _ollama_available() -> bool:
+        """探测本机 Ollama 服务，结果进程内缓存，避免每次规划都探测。"""
+        try:
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            with opener.open("http://127.0.0.1:11434/api/tags", timeout=1) as resp:
+                return resp.status == 200
+        except Exception:
+            return False
 
     def plan(
         self, instruction: str, context: Optional[Dict[str, Any]] = None
@@ -101,15 +125,29 @@ class RulePlanner:
                 )
             )
 
-        # 兜底：至少生成一个 mock_llm 节点，保证任意指令可执行
+        # 兜底：本机 Ollama 可用则用真实模型回答，否则退回 mock
         if not nodes:
-            nodes.append(
-                TaskNode(
-                    id="t_llm",
-                    tool="mock_llm",
-                    params={"prompt": text, "max_tokens": 256},
+            use_real = self._use_real_llm_fallback
+            if use_real is None:
+                use_real = self._ollama_available()
+            if use_real and "llm_answer" in {
+                tool.name for tool in self.registry.list_tools()
+            }:
+                nodes.append(
+                    TaskNode(
+                        id="t_answer",
+                        tool="llm_answer",
+                        params={"question": text},
+                    )
                 )
-            )
+            else:
+                nodes.append(
+                    TaskNode(
+                        id="t_llm",
+                        tool="mock_llm",
+                        params={"prompt": text, "max_tokens": 256},
+                    )
+                )
 
         return Workflow(
             id=f"wf_{uuid.uuid4().hex[:8]}",
