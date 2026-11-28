@@ -13,6 +13,7 @@ COPY --from=builder /install /usr/local
 # 非 root 用户运行（安全最佳实践）
 RUN useradd --create-home appuser
 COPY backend ./backend
+COPY apps ./apps
 COPY examples ./examples
 RUN mkdir -p /app/data && chown -R appuser:appuser /app
 USER appuser
