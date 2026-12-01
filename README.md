@@ -61,31 +61,46 @@ curl localhost:8000/api/v1/history
 curl localhost:8000/api/v1/history/stats/summary
 ```
 
-跑测试：`pytest -q`（31 个，全过）。工具评测集 30 个用例全过（算术 / 文本 / JSON / 检索 / 日期倒计时 / 事实检索 / 真实工具，含预期报错路径），`GET /api/v1/evaluation` 返回总体与分工具通过率。
+跑测试：`pytest -q`（33 个，全过）。工具评测集 30 个用例全过（算术 / 文本 / JSON / 检索 / 日期倒计时 / 事实检索 / 真实工具，含预期报错路径），`GET /api/v1/evaluation` 返回总体与分工具通过率。
 
 ## 要不要接 LLM
 
-默认不接，规则规划器零依赖可跑。想接的话，按模型二选一（依赖见 `requirements.txt` 注释）：
+默认不接，规则规划器零依赖可跑。想接的话，按模型三选一：
 
 ```bash
-# OpenAI / 兼容接口
-pip install langchain-openai
-export AGENTFLOW_LLM_PROVIDER=openai
-export OPENAI_API_KEY=sk-...
+# 方案 A：Agnes 3.0 Flash（免费、OpenAI 兼容、无需本地显卡）
+# 1) 在 https://platform.agnes-ai.com/settings/apiKeys 创建 API Key
+# 2) 设置环境变量（Key 只放环境变量，不要写进代码或提交到仓库）
+export AGENTFLOW_LLM_PROVIDER=agnes
+export AGENTFLOW_LLM_BASE_URL=https://api.agnes-ai.cn/v1
+export AGENTFLOW_LLM_API_KEY=你的_Agnes_Key
+export AGENTFLOW_LLM_MODEL=agnes-3.0-flash
 
-# 或本地 Ollama（无需 API Key）
-pip install langchain-ollama
+# 方案 B：其它 OpenAI 兼容服务
+export AGENTFLOW_LLM_PROVIDER=openai
+export AGENTFLOW_LLM_BASE_URL=https://api.example.com/v1
+export AGENTFLOW_LLM_API_KEY=sk-...
+export AGENTFLOW_LLM_MODEL=gpt-4o-mini
+
+# 方案 C：本地 Ollama（无需 API Key，显式指定可忽略上面的兼容配置）
 export AGENTFLOW_LLM_PROVIDER=ollama
 export AGENTFLOW_LLM_MODEL=deepseek-r1:1.5b
 ```
+
+**Agnes 接入要点**：
+
+- 不需要 CC Switch。CC Switch 是给 Claude Code / Codex 这类 CLI 工具改配置用的，管不到本项目这个 FastAPI 应用；本项目直接读环境变量即可。
+- 兼容端点用 OpenAI 的 `/chat/completions`，请求头 `Authorization: Bearer <key>`，响应取 `choices[0].message.content`。国内站 `https://api.agnes-ai.cn/v1`，国际站 `https://apihub.agnes-ai.com/v1`，两站 Key 不通用，按注册站点选择。
+- `llm_answer` 与 Critic 复核共用同一通道；`langchain-openai` / `langchain-ollama` 是**可选**的：装了可用 LangChain 规划器，没装则 Critic 与问答走内置 urllib 通道，核心功能不受影响。
+- 环境变量也可简写为 `AGNES_API_KEY`（Agnes 专用）或 `OPENAI_API_KEY`（通用兜底），优先级：`AGENTFLOW_LLM_API_KEY` > `AGNES_API_KEY` > `OPENAI_API_KEY`。
 
 LLM 输出解析失败会自动降级回规则规划器——线上不能因为模型抽风就挂掉。规划器还会从注册表自动读取真实工具列表喂给 LLM，避免小模型把 `calculator` 编成"计算器"导致工具找不到。
 
 `LangChainPlanner` 用 `ChatPromptTemplate | llm | StrOutputParser` 的 LCEL 写法。**已在本机 Ollama + deepseek-r1:1.5b 上做过真实调用验证**：能解析出 calculator + text_stats + 依赖节点，端到端得到正确结果；实测连续 3 次里 2 次全通过、1 次因小模型规划出错误参数而失败（Critic 会标出失败节点）。这个波动是 1.5B 模型的真实能力边界，换更大的模型会稳定得多。默认不接 LLM 正是为了避开这种不确定性。
 
-Critic 也支持同一套 LLM：配置 `AGENTFLOW_LLM_PROVIDER=ollama` 后自动启用模型复核，判断结果是否真正完成任务。已用本机 deepseek-r1:1.5b 验证，能给出中文评价（如"任务 'calc' 成功执行，计算结果正确"）。模型不可用或输出异常时自动降级为纯规则结论，规则层的失败判定不会被 LLM 推翻。
+Critic 也支持同一套 LLM：配置上述任一 provider 后自动启用模型复核，判断结果是否真正完成任务。已用本机 deepseek-r1:1.5b 验证，能给出中文评价（如"任务 'calc' 成功执行，计算结果正确"）。Agnes 等 OpenAI 兼容接口在未安装 `langchain-openai` 时也能复核（走内置 HTTP 通道）。模型不可用或输出异常时自动降级为纯规则结论，规则层的失败判定不会被 LLM 推翻。
 
-**开放问题的兜底策略**：规则规划器遇到无法识别、又不带事实疑问词的开放问题，会探测本机 Ollama——可用则调用 `llm_answer` 真实推理，不可用则退回 `mock_llm`（Critic 会判"仅回显"FAIL，不假装完成）。探测结果进程内缓存，可用 `RulePlanner(registry, use_real_llm_fallback=False)` 强制离线模式。
+**开放问题的兜底策略**：规则规划器遇到无法识别、又不带事实疑问词的开放问题，会判断是否有真实 LLM——配了 Agnes（base_url + key）或本机 Ollama 可用则调用 `llm_answer` 真实推理，否则退回 `mock_llm`（Critic 会判"仅回显"FAIL，不假装完成）。探测结果进程内缓存，可用 `RulePlanner(registry, use_real_llm_fallback=False)` 强制离线模式。
 
 ## 事实问答：真实检索源
 
@@ -116,15 +131,15 @@ backend/
   tools/        base（装饰器注册 + Schema 生成）
                 builtin（算术、文本、检索等基础工具）
                 realworld（AST 扫描、pytest、文件盘点、HTTP 探测、日期倒计时、分层事实检索、证据约束问答）
-  planner/      规则规划器（中文数字、日期意图、事实问答 DAG、Ollama 自动探测兜底）+ LangChain 规划器
-  agents/       Critic（规则硬约束 + 可选 LLM 复核 + 自动降级）
+  planner/      规则规划器（中文数字、日期意图、事实问答 DAG、Agnes/Ollama 自动探测兜底）+ LangChain 规划器
+  agents/       Critic（规则硬约束 + 可选 LLM 复核：LangChain 或内置 HTTP + 自动降级）
   evaluation/   工具评测集（30 例，含异常路径与分工具统计）
   storage.py    SQLite 执行历史
   api/          FastAPI 路由
 apps/
   repo_doctor.py   仓库体检应用（完整 DAG 示例）
 frontend/        React 界面（执行历史、评测分工具统计、Critic 结果展示）
-tests/           31 个测试
+tests/           33 个测试
 ```
 
 ## 设计取舍与边界

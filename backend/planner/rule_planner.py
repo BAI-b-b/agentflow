@@ -57,7 +57,18 @@ class RulePlanner:
     @staticmethod
     @lru_cache(maxsize=1)
     def _ollama_available() -> bool:
-        """探测本机 Ollama 服务，结果进程内缓存，避免每次规划都探测。"""
+        """判断真实 LLM 是否可用：Agnes/OpenAI 兼容配置优先，否则探测本机 Ollama。
+
+        结果进程内缓存，避免每次规划都探测（方法名保留以兼容旧调用/测试）。
+        """
+        from ..config import settings
+
+        if (
+            settings.llm_provider.strip().lower() != "ollama"
+            and settings.llm_base_url
+            and settings.llm_api_key
+        ):
+            return True
         try:
             opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
             with opener.open("http://127.0.0.1:11434/api/tags", timeout=1) as resp:

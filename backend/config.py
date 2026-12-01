@@ -16,10 +16,15 @@ class Settings:
     host: str = "0.0.0.0"
     port: int = 8000
     max_concurrency: int = 5
-    # 可选：配置 LLM 后启用 LangChainPlanner
-    llm_provider: str = ""  # "openai" | "ollama" | ""
+    # 可选：配置 LLM 后启用 LangChainPlanner / Critic LLM 复核
+    # llm_provider: "openai" | "agnes" | "ollama" | ""
+    #   - 留空但配置了 llm_base_url + llm_api_key 时，按 OpenAI 兼容接口处理
+    #   - 显式 "ollama" 可强制本机模型，忽略 OpenAI 兼容配置
+    llm_provider: str = ""
+    llm_base_url: str = ""  # OpenAI 兼容端点，如 https://api.agnes-ai.cn/v1
+    llm_api_key: str = ""  # 从 AGENTFLOW_LLM_API_KEY / AGNES_API_KEY / OPENAI_API_KEY 读取
     llm_model: str = "gpt-4o-mini"
-    openai_api_key: str = ""
+    openai_api_key: str = ""  # 兼容旧配置；等价于 llm_api_key
     db_path: str = "agentflow.db"  # 执行历史 SQLite 路径（容器内可挂载卷）
 
     @classmethod
@@ -33,6 +38,12 @@ class Settings:
             port=int(os.getenv("AGENTFLOW_PORT", "8000")),
             max_concurrency=int(os.getenv("AGENTFLOW_MAX_CONCURRENCY", "5")),
             llm_provider=os.getenv("AGENTFLOW_LLM_PROVIDER", ""),
+            llm_base_url=os.getenv("AGENTFLOW_LLM_BASE_URL", "").rstrip("/"),
+            llm_api_key=(
+                os.getenv("AGENTFLOW_LLM_API_KEY", "")
+                or os.getenv("AGNES_API_KEY", "")
+                or os.getenv("OPENAI_API_KEY", "")
+            ),
             llm_model=os.getenv("AGENTFLOW_LLM_MODEL", "gpt-4o-mini"),
             openai_api_key=os.getenv("OPENAI_API_KEY", ""),
             db_path=os.getenv("AGENTFLOW_DB_PATH", "agentflow.db"),

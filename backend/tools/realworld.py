@@ -292,9 +292,86 @@ def _coerce_evidence(evidence: Any) -> Dict[str, Any]:
     return {}
 
 
+def _resolve_llm() -> tuple[str, str, str, str]:
+    """解析当前生效的 LLM 通道。
+
+    返回 (kind, base_url, api_key, model)，kind 为 "openai" 或 "ollama"。
+    判定顺序：
+      1. 显式 AGENTFLOW_LLM_PROVIDER=ollama -> 本机（忽略 OpenAI 兼容配置）
+      2. 配置了 base_url + api_key -> OpenAI 兼容（Agnes / OpenAI 等）
+      3. 否则 -> 本机 Ollama
+    """
+    from ..config import settings  # 局部导入，避免工具模块与配置循环依赖
+
+    provider = settings.llm_provider.strip().lower()
+    if provider == "ollama":
+        return "ollama", "", "", settings.llm_model
+    if settings.llm_base_url and settings.llm_api_key:
+        return "openai", settings.llm_base_url, settings.llm_api_key, settings.llm_model
+    return "ollama", "", "", settings.llm_model
+
+
+def _call_llm(
+    prompt: str,
+    model: str,
+    timeout: int = 60,
+) -> tuple[str, str]:
+    """向当前配置的 LLM 发送 prompt，返回 (文本, 实际模型名)。"""
+    kind, base, key, configured_model = _resolve_llm()
+    if kind == "openai":
+        # OpenAI 兼容：Agnes 等。国内站提示词不需要 system 角色，单条 user 即可。
+        payload = json.dumps(
+            {
+                "model": configured_model,
+                "messages": [{"role": "user", "content": prompt}],
+                "temperature": 0,
+                "stream": False,
+            },
+            ensure_ascii=False,
+        ).encode("utf-8")
+        request = urllib.request.Request(
+            base + "/chat/completions",
+            data=payload,
+            headers={
+                "Content-Type": "application/json",
+                "Authorization": f"Bearer {key}",
+            },
+        )
+        # 直连：Agness 国内站无需代理，环境变量里的本地代理会误伤
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        try:
+            with opener.open(request, timeout=timeout) as resp:
+                data = json.load(resp)
+        except Exception as exc:  # noqa: BLE001
+            raise RuntimeError(f"OpenAI 兼容接口调用失败: {exc}") from exc
+        try:
+            text = (data["choices"][0]["message"]["content"] or "").strip()
+        except (KeyError, IndexError, TypeError) as exc:
+            raise RuntimeError(f"OpenAI 兼容接口返回格式异常: {str(data)[:200]}") from exc
+        return text, configured_model
+
+    # 本机 Ollama：保持原有 /api/generate 路径与参数
+    payload = json.dumps(
+        {"model": model, "prompt": prompt, "stream": False},
+        ensure_ascii=False,
+    ).encode("utf-8")
+    request = urllib.request.Request(
+        "http://127.0.0.1:11434/api/generate",
+        data=payload,
+        headers={"Content-Type": "application/json"},
+    )
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        with opener.open(request, timeout=timeout) as resp:
+            data = json.load(resp)
+    except Exception as exc:  # noqa: BLE001
+        raise RuntimeError(f"Ollama 调用失败: {exc}") from exc
+    return (data.get("response") or "").strip(), model
+
+
 @tool(
     name="llm_answer",
-    description="用本机 Ollama 回答自然语言问题，可传检索证据以约束回答（需 11434 端口运行）。",
+    description="回答自然语言问题（本机 Ollama 或 OpenAI 兼容接口如 Agnes），可传检索证据约束回答。",
     parameters=[
         ToolParameter(name="question", type="string", description="问题文本"),
         ToolParameter(
@@ -354,25 +431,8 @@ def llm_answer(
     else:
         prompt = f"请简洁准确地回答问题：{question}"
 
-    payload = json.dumps(
-        {"model": model, "prompt": prompt, "stream": False},
-        ensure_ascii=False,
-    ).encode("utf-8")
-    request = urllib.request.Request(
-        "http://127.0.0.1:11434/api/generate",
-        data=payload,
-        headers={"Content-Type": "application/json"},
-    )
     started = time.perf_counter()
-    # 绕过环境变量代理，直连本机 Ollama
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-    try:
-        with opener.open(request, timeout=60) as resp:
-            data = json.load(resp)
-    except Exception as exc:  # noqa: BLE001
-        raise RuntimeError(f"Ollama 调用失败: {exc}") from exc
-
-    raw = (data.get("response") or "").strip()
+    raw, used_model = _call_llm(prompt, model)
     answer = raw
     grounded = False
     if has_evidence_arg and best:
@@ -391,7 +451,7 @@ def llm_answer(
     return {
         "question": question,
         "answer": answer,
-        "model": model,
+        "model": used_model,
         "grounded": grounded,
         "evidence_used": best if has_evidence_arg else "",
         "elapsed_ms": round((time.perf_counter() - started) * 1000, 1),

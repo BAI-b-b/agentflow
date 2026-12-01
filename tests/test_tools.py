@@ -136,3 +136,76 @@ def test_llm_answer_no_evidence():
     assert "未找到可靠证据" in out["answer"]
     assert out["grounded"] is False
     assert out["elapsed_ms"] == 0
+
+
+def test_llm_channel_openai_compatible(monkeypatch):
+    """配置 Agnes 等 OpenAI 兼容接口时走 /chat/completions，Bearer 认证与模型名正确。"""
+    import json
+    import threading
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+
+    from backend import config
+    from backend.tools import realworld
+
+    captured: dict = {}
+
+    class FakeLLM(BaseHTTPRequestHandler):
+        def do_POST(self):
+            size = int(self.headers.get("Content-Length", 0))
+            captured["path"] = self.path
+            captured["auth"] = self.headers.get("Authorization")
+            captured["body"] = json.loads(self.rfile.read(size))
+            out = json.dumps(
+                {"choices": [{"message": {"content": "FAKE_AGNES_REPLY"}}]}
+            ).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(out)))
+            self.end_headers()
+            self.wfile.write(out)
+
+        def log_message(self, *args):
+            pass
+
+    server = HTTPServer(("127.0.0.1", 0), FakeLLM)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    port = server.server_address[1]
+
+    try:
+        fake_settings = config.Settings(
+            llm_provider="agnes",
+            llm_base_url=f"http://127.0.0.1:{port}/v1",
+            llm_api_key="fake-key",
+            llm_model="agnes-3.0-flash",
+        )
+        monkeypatch.setattr(config, "settings", fake_settings)
+
+        kind, base, key, model = realworld._resolve_llm()
+        assert (kind, base, key, model) == (
+            "openai", f"http://127.0.0.1:{port}/v1", "fake-key", "agnes-3.0-flash"
+        )
+
+        out = realworld.llm_answer("你好")
+        assert out["answer"] == "FAKE_AGNES_REPLY"
+        assert out["model"] == "agnes-3.0-flash"
+        assert captured["path"] == "/v1/chat/completions"
+        assert captured["auth"] == "Bearer fake-key"
+        assert captured["body"]["model"] == "agnes-3.0-flash"
+        assert captured["body"]["messages"][0]["role"] == "user"
+    finally:
+        server.shutdown()
+
+
+def test_llm_channel_ollama_when_explicit(monkeypatch):
+    """显式 provider=ollama 时忽略 OpenAI 兼容配置，保持本机通道。"""
+    from backend import config
+    from backend.tools import realworld
+
+    fake_settings = config.Settings(
+        llm_provider="ollama",
+        llm_base_url="https://example.invalid/v1",
+        llm_api_key="should-be-ignored",
+        llm_model="deepseek-r1:1.5b",
+    )
+    monkeypatch.setattr(config, "settings", fake_settings)
+    assert realworld._resolve_llm()[0] == "ollama"

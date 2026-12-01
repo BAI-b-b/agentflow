@@ -105,6 +105,49 @@ def build_llm_reviewer(llm: Any) -> Optional[Reviewer]:
     return reviewer
 
 
+def build_http_reviewer(llm_caller: Callable[[str], str]) -> Optional[Reviewer]:
+    """用任意同步文本生成函数构造异步评审 callable（无需 LangChain）。
+
+    llm_caller 接收 prompt、返回模型文本。用于 OpenAI 兼容接口（如 Agnes）
+    在未安装 langchain-openai 时仍可启用模型复核。
+    """
+    import asyncio
+
+    async def reviewer(result: WorkflowResult) -> Optional[ReviewVerdict]:
+        payload = {
+            "workflow_id": result.workflow_id,
+            "status": result.status.value,
+            "elapsed_ms": round(result.elapsed_ms, 1),
+            "tasks": [
+                {
+                    "id": r.task_id,
+                    "status": r.status.value,
+                    "output": _truncate(r.output),
+                    "error": r.error,
+                }
+                for r in result.task_results
+            ],
+        }
+        prompt = _REVIEW_PROMPT.format(
+            payload=json.dumps(payload, ensure_ascii=False)
+        )
+        try:
+            text = await asyncio.to_thread(llm_caller, prompt)
+        except Exception:  # noqa: BLE001 - LLM 故障不应阻断主链路
+            return None
+        data = _parse_json(text)
+        if data is None:
+            return None
+        passed = bool(data.get("passed", True))
+        return ReviewVerdict(
+            passed=passed,
+            reasons=[str(item) for item in (data.get("reasons") or []) if item],
+            needs_human=not passed,
+        )
+
+    return reviewer
+
+
 @dataclass
 class ReviewVerdict:
     """复核结论。"""
