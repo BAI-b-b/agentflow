@@ -301,3 +301,25 @@ def test_rule_planner_weather_intent():
 
     workflow2 = planner.plan("北京未来3天天气")
     assert workflow2.nodes[0].params == {"city": "北京", "days": 3}
+
+
+def test_rule_planner_search_and_fallback_use_real_llm():
+    """配置真实 LLM 时，检索总结与兜底问答都走真实工具，不用 mock 回显。"""
+    from backend.tools.realworld import register_realworld_tools
+
+    registry = ToolRegistry()
+    register_builtin_tools(registry)
+    register_realworld_tools(registry)
+    # 强制启用真实 LLM（不依赖 .env / Ollama 探测）
+    planner = RulePlanner(registry, use_real_llm_fallback=True)
+
+    workflow = planner.plan("搜索 AgentFlow 工作流并总结一下")
+    tools = [n.tool for n in workflow.nodes]
+    assert tools == ["web_search", "llm_answer"], tools
+    assert "{{t_search.output}}" in workflow.nodes[1].params["evidence"]
+    assert "mock_" not in "".join(tools)
+
+    # 兜底：无匹配意图时直接用 llm_answer 自由回答
+    fallback = planner.plan("你好，随便聊聊")
+    assert [n.tool for n in fallback.nodes] == ["llm_answer"]
+    assert "prompt" not in fallback.nodes[0].params

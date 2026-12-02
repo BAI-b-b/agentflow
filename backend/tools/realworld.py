@@ -525,10 +525,15 @@ def llm_answer(
 
     # 事实问答拿不到可靠证据：绝不让模型自由发挥
     if has_evidence_arg and info and not evidence_found:
+        # 返回当前实际生效的模型名（而非函数默认参数），避免误报 deepseek
+        try:
+            _, _, _, active_model = _resolve_llm()
+        except Exception:  # noqa: BLE001
+            active_model = model
         return {
             "question": question,
             "answer": "检索源未找到可靠证据，无法回答该问题",
-            "model": model,
+            "model": active_model,
             "grounded": False,
             "evidence_used": "",
             "elapsed_ms": 0,
@@ -548,12 +553,23 @@ def llm_answer(
                 evidence if isinstance(evidence, str)
                 else json.dumps(evidence, ensure_ascii=False)
             )
-        prompt = (
-            "你是信息抽取助手。从下面的资料中找出能直接回答问题的那一句，原样抄出。\n"
-            "规则：只能用资料里的原句；不要推理、不要改写、不要用自己的知识；"
-            "资料里确实没有就只输出“资料中未找到”。\n\n"
-            f"资料：\n{evidence_text}\n\n问题：{question}\n\n答案："
-        )
+        # 总结/归纳类问题允许综合多句证据，仍严格限定在资料范围内；
+        # 普通事实题保持"抄一句"的抽取式，避免模型发挥。
+        if re.search(r"总结|归纳|概述|概括|介绍一下", question):
+            prompt = (
+                "你是资料总结助手。请综合下面资料中的所有相关句子，完整回答问题。\n"
+                "规则：只能使用资料里的信息；不要引入资料之外的知识；"
+                "按问题要求覆盖全部要点（如定义、特点、场景、代表）；"
+                "资料里确实没有就只输出“资料中未找到”。\n\n"
+                f"资料：\n{evidence_text}\n\n问题：{question}\n\n答案："
+            )
+        else:
+            prompt = (
+                "你是信息抽取助手。从下面的资料中找出能直接回答问题的那一句，原样抄出。\n"
+                "规则：只能用资料里的原句；不要推理、不要改写、不要用自己的知识；"
+                "资料里确实没有就只输出“资料中未找到”。\n\n"
+                f"资料：\n{evidence_text}\n\n问题：{question}\n\n答案："
+            )
     else:
         prompt = f"请简洁准确地回答问题：{question}"
 
@@ -564,13 +580,35 @@ def llm_answer(
     if has_evidence_arg and best:
         # 只允许"完全出自证据"的精简答案（如"雷军"）。照抄资料噪声、
         # 编造人名、"资料中未找到"一律回退到证据原句，杜绝答非所问。
-        faithful = (
-            bool(raw)
-            and "未找到" not in raw
-            and len(raw) >= 2
-            and len(raw) <= len(best)
-            and _content_tokens(raw).issubset(_content_tokens(best))
-        )
+        # 总结模式以完整资料 + 问题本身为校验基准（标题词如"概念/特点"来自问题）；
+        # 抽取模式以单一证据句为基准。
+        is_summary = bool(re.search(r"总结|归纳|概述|概括|介绍一下", question))
+        basis = evidence_text if is_summary else best
+        basis_tokens = _content_tokens(basis)
+        if is_summary:
+            basis_tokens |= _content_tokens(question)
+        if is_summary:
+            # 总结输出是改写整合，固定滑窗切词会边界错位误判；
+            # 改用字符二元组覆盖率，允许合理改写但拒绝凭空编造。
+            def bigrams(text: str) -> set:
+                compact = re.sub(r"[#\s\W_]+", "", text, flags=re.UNICODE)
+                return {compact[i : i + 2] for i in range(len(compact) - 1)}
+
+            out_bg, base_bg = bigrams(raw), bigrams(basis + " " + question)
+            faithful = (
+                bool(raw)
+                and "未找到" not in raw
+                and len(raw) >= 2
+                and bool(out_bg)
+                and len(out_bg & base_bg) / len(out_bg) >= 0.80
+            )
+        else:
+            faithful = (
+                bool(raw)
+                and "未找到" not in raw
+                and len(raw) >= 2
+                and _content_tokens(raw).issubset(basis_tokens)
+            )
         answer = raw if faithful else best
         grounded = True  # 答案始终有证据支撑
 
@@ -579,7 +617,10 @@ def llm_answer(
         "answer": answer,
         "model": used_model,
         "grounded": grounded,
-        "evidence_used": best if has_evidence_arg else "",
+        "evidence_used": (
+            (evidence_text if re.search(r"总结|归纳|概述|概括|介绍一下", question) else best)
+            if has_evidence_arg else ""
+        ),
         "elapsed_ms": round((time.perf_counter() - started) * 1000, 1),
     }
 
@@ -666,6 +707,17 @@ _LOCAL_CORPUS: Dict[str, Dict[str, str]] = {
             "中国的省份数量：中国共有23个省，另外有5个自治区、4个直辖市和2个特别行政区。"
             "中国共有34个省级行政区，包括23个省、5个自治区、4个直辖市和2个特别行政区。"
             "中国的省份指省、自治区与直辖市；若只算省则为23个，连同自治区等省级行政区共34个。"
+        ),
+    },
+    "DAG 工作流引擎": {
+        "url": "https://zh.wikipedia.org/wiki/工作流",
+        "text": (
+            "DAG 工作流引擎（有向无环图工作流引擎）把任务组织成有向无环图，通过拓扑排序确定执行顺序。"
+            "DAG 引擎的核心能力包括任务依赖解析、无依赖节点并行执行与上游失败传播；"
+            "DAG 工作流引擎的典型应用场景包括数据处理流水线、CI/CD 持续集成、机器学习训练编排与 ETL 任务调度。"
+            "代表实现有 Apache Airflow、Prefect、Dagster 与 Argo Workflows。"
+            "AgentFlow 基于 FastAPI 实现的 DAG 引擎支持依赖注入与失败重试，工具注册中心通过装饰器注册工具；"
+            "LangChain 规划器可将自然语言指令拆解为多步骤 DAG 任务，Critic 对执行结果做质量复核。"
         ),
     },
 }
@@ -835,7 +887,8 @@ def _search_local(query: str, keywords: List[str], top_k: int) -> List[Dict[str,
     for title, doc in _LOCAL_CORPUS.items():
         if not any(kw.lower() in (title + doc["text"]).lower() for kw in keywords):
             continue
-        hits = _evidence_sentences(doc["text"], keywords)
+        # 至少取 5 句证据，避免总结类问题漏掉场景/代表等后续要点
+        hits = _evidence_sentences(doc["text"], keywords, limit=max(top_k, 5))
         if not hits:
             continue
         results.append(

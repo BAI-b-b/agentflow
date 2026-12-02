@@ -61,7 +61,7 @@ curl localhost:8000/api/v1/history
 curl localhost:8000/api/v1/history/stats/summary
 ```
 
-跑测试：`pytest -q`（37 个，全过）。工具评测集 30 个用例全过（算术 / 文本 / JSON / 检索 / 日期倒计时 / 事实检索 / 真实工具，含预期报错路径），`GET /api/v1/evaluation` 返回总体与分工具通过率。
+跑测试：`pytest -q`（38 个，全过）。工具评测集 30 个用例全过（算术 / 文本 / JSON / 检索 / 日期倒计时 / 事实检索 / 真实工具，含预期报错路径），`GET /api/v1/evaluation` 返回总体与分工具通过率。
 
 **内置真实工具**：`ast_scan`（代码静态分析）、`run_pytest`、`file_inventory`、`http_probe`（HTTP 探测）、`date_diff`（日期倒计时）、`web_search`（事实检索）、`llm_answer`（证据约束问答）、`weather`（城市天气预报）。天气走 Open-Meteo（5 天，经本机 7897 代理）优先、wttr.in 直连（3 天）回退，带 10 分钟缓存；问"广州近5天天气"会直接规划成单个 `weather` 节点，不会再误用 `http_probe` 抓原始响应头。
 
@@ -115,7 +115,9 @@ LLM 输出解析失败会自动降级回规则规划器——线上不能因为�
 
 Critic 也支持同一套 LLM：配置上述任一 provider 后自动启用模型复核，判断结果是否真正完成任务。已用本机 deepseek-r1:1.5b 验证，能给出中文评价（如"任务 'calc' 成功执行，计算结果正确"）。Agnes 等 OpenAI 兼容接口在未安装 `langchain-openai` 时也能复核（走内置 HTTP 通道）。模型不可用或输出异常时自动降级为纯规则结论，规则层的失败判定不会被 LLM 推翻。
 
-**开放问题的兜底策略**：规则规划器遇到无法识别、又不带事实疑问词的开放问题，会判断是否有真实 LLM——配了 Agnes（base_url + key）或本机 Ollama 可用则调用 `llm_answer` 真实推理，否则退回 `mock_llm`（Critic 会判"仅回显"FAIL，不假装完成）。探测结果进程内缓存，可用 `RulePlanner(registry, use_real_llm_fallback=False)` 强制离线模式。
+**开放问题的兜底策略**：规则规划器遇到无法识别、又不带事实疑问词的开放问题，会判断是否有真实 LLM——配了 Hy4 flash / Agnes（base_url + key）或本机 Ollama 可用则调用 `llm_answer` 真实推理，否则退回 `mock_llm`（Critic 会判"仅回显"FAIL，不假装完成）。探测结果进程内缓存，可用 `RulePlanner(registry, use_real_llm_fallback=False)` 强制离线模式。
+
+**工具能力全接大模型**：配置真实 LLM 时，原先用 mock 回显的两条链路也切到真实模型——①「搜索/检索 + 总结」从 `mock_search → mock_llm` 改为 `web_search → llm_answer`；②开放问题兜底从 `mock_llm` 改为 `llm_answer`。LangChainPlanner 的 prompt 也明确禁止使用 `mock_search`/`mock_llm`。`mock_*` 工具本身保留，仅供离线评测与演示。总结类问题（含"总结/归纳/概述"）的 `llm_answer` 走**综合模式**：基于全部证据句整合回答（字符二元组覆盖率校验防幻觉），普通事实题仍是"抄一句"抽取式。无证据时返回当前生效模型名，不再误报默认值。
 
 ## 事实问答：真实检索源
 
@@ -158,7 +160,7 @@ backend/
 apps/
   repo_doctor.py   仓库体检应用（完整 DAG 示例）
 frontend/        React 界面（执行历史、评测分工具统计、Critic 结果展示）
-tests/           37 个测试
+tests/           38 个测试
 ```
 
 ## 设计取舍与边界

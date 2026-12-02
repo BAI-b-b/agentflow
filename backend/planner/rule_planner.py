@@ -103,26 +103,56 @@ class RulePlanner:
             )
 
         # 意图 3：检索 + 总结（构建有依赖的 DAG）
+        # 有真实 LLM 时用 web_search + llm_answer（Hy4 flash 等）；
+        # 无 LLM 时才退回 mock_search + mock_llm 离线演示。
+        available_tools = {tool.name for tool in self.registry.list_tools()}
+        use_real = self._use_real_llm_fallback
+        if use_real is None:
+            use_real = self._ollama_available()
+        real_qa = use_real and {"web_search", "llm_answer"}.issubset(available_tools)
+
         if re.search(r"搜索|检索|查找|search|总结|归纳", text, re.I):
-            query = self._extract_quoted(text) or text
-            nodes.append(
-                TaskNode(
-                    id="t_search",
-                    tool="mock_search",
-                    params={"query": query, "top_k": 3},
+            query = self._extract_quoted(text) or re.sub(
+                r"搜索|检索|查找|总结一下|归纳一下|请|帮我|的", " ", text
+            ).strip() or text
+            if real_qa:
+                nodes.append(
+                    TaskNode(
+                        id="t_search",
+                        tool="web_search",
+                        params={"query": query, "top_k": 3},
+                    )
                 )
-            )
-            nodes.append(
-                TaskNode(
-                    id="t_summary",
-                    tool="mock_llm",
-                    params={
-                        "prompt": "请总结以下检索结果：{{t_search.output}}",
-                        "max_tokens": 200,
-                    },
-                    depends_on=["t_search"],
+                nodes.append(
+                    TaskNode(
+                        id="t_summary",
+                        tool="llm_answer",
+                        params={
+                            "question": f"请基于检索结果总结：{text}",
+                            "evidence": "{{t_search.output}}",
+                        },
+                        depends_on=["t_search"],
+                    )
                 )
-            )
+            else:
+                nodes.append(
+                    TaskNode(
+                        id="t_search",
+                        tool="mock_search",
+                        params={"query": query, "top_k": 3},
+                    )
+                )
+                nodes.append(
+                    TaskNode(
+                        id="t_summary",
+                        tool="mock_llm",
+                        params={
+                            "prompt": "请总结以下检索结果：{{t_search.output}}",
+                            "max_tokens": 200,
+                        },
+                        depends_on=["t_search"],
+                    )
+                )
 
         # 意图 4：日期倒计时（距离某日期还有多久）
         if re.search(r"距离|还有多久|还有多少天|还有几天|倒计时", text) and re.search(
@@ -188,14 +218,9 @@ class RulePlanner:
                 )
             )
 
-        # 兜底：本机 Ollama 可用则用真实模型回答，否则退回 mock
+        # 兜底：真实 LLM（Hy4 flash / Agnes / Ollama）可用则直接回答，否则退回 mock
         if not nodes:
-            use_real = self._use_real_llm_fallback
-            if use_real is None:
-                use_real = self._ollama_available()
-            if use_real and "llm_answer" in {
-                tool.name for tool in self.registry.list_tools()
-            }:
+            if use_real and "llm_answer" in available_tools:
                 nodes.append(
                     TaskNode(
                         id="t_answer",

@@ -50,6 +50,10 @@ _PLAN_PROMPT = """你是一个任务规划器。请把用户的指令拆解成�
 4. 选对工具（重要）：查询天气/气温用 weather，不要用 http_probe 抓网页；
    计算日期间隔用 date_diff；查人物/实体事实用 web_search + llm_answer；
    http_probe 只用于探测某个 URL 的 HTTP 状态，不用于回答问题。
+5. 禁止使用 mock_search / mock_llm：它们是离线演示用的回显工具，不产生真实答案。
+   检索总结一律用 web_search + llm_answer；开放问答直接用 llm_answer。
+   llm_answer 的 params 只接受 question 和可选的 evidence（引用 web_search 输出），
+   不要传 prompt / max_tokens 等参数。
 """
 
 
