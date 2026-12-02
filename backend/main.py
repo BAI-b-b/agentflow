@@ -43,12 +43,9 @@ def _has_real_llm() -> bool:
     """是否配置了可用的真实 LLM（OpenAI 兼容或本机 Ollama）。"""
     if settings.llm_provider == "ollama":
         return True
-    if settings.llm_provider in ("openai", "agnes") and (
-        settings.llm_api_key or settings.openai_api_key
-    ):
-        return True
-    # 未显式声明 provider，但给了 base_url + key
-    return bool(settings.llm_base_url and settings.llm_api_key)
+    # 通用判定：任何 OpenAI 兼容服务（agnes / hy4 / openai / 自定义），
+    # 只要给了 base_url + key 就视为可用，不必逐个枚举 provider 名。
+    return bool(settings.llm_base_url and (settings.llm_api_key or settings.openai_api_key))
 
 
 def _try_build_critic() -> CriticAgent:
@@ -120,22 +117,21 @@ def create_app() -> FastAPI:
 
 
 def _build_llm():  # pragma: no cover - 需要外部依赖
-    """按配置构造 LangChain LLM（OpenAI / Ollama）。"""
-    if settings.llm_provider in ("openai", "agnes") and (
-        settings.llm_api_key or settings.openai_api_key
-    ):
+    """按配置构造 LangChain LLM（OpenAI 兼容 / Ollama）。"""
+    if settings.llm_provider == "ollama":
+        from langchain_ollama import OllamaLLM
+
+        return OllamaLLM(model=settings.llm_model, temperature=0)
+    # 通用 OpenAI 兼容端点：Agnes / 腾讯 Hy4 flash / 其它自定义服务
+    if settings.llm_base_url and (settings.llm_api_key or settings.openai_api_key):
         from langchain_openai import ChatOpenAI
 
         return ChatOpenAI(
             model=settings.llm_model,
             api_key=settings.llm_api_key or settings.openai_api_key,
-            base_url=settings.llm_base_url or None,  # Agnes 等兼容端点
+            base_url=settings.llm_base_url,
             temperature=0,
         )
-    if settings.llm_provider == "ollama":
-        from langchain_ollama import OllamaLLM
-
-        return OllamaLLM(model=settings.llm_model, temperature=0)
     return None
 
 

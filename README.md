@@ -67,28 +67,40 @@ curl localhost:8000/api/v1/history/stats/summary
 
 ## 要不要接 LLM
 
-默认不接，规则规划器零依赖可跑。想接的话，按模型三选一：
+默认不接，规则规划器零依赖可跑。想接的话，按模型四选一（当前 `.env` 默认方案 A）：
 
 ```bash
-# 方案 A：Agnes 3.0 Flash（免费、OpenAI 兼容、无需本地显卡）
+# 方案 A：腾讯云 TokenHub - Hy4 flash（当前默认，OpenAI 兼容，国内直连）
+# 1) 腾讯云控制台 -> TokenHub -> 开通服务 -> API Key 管理 -> 创建
+#    必须用 TokenHub 的 sk- 密钥，不是 CAM 的 SecretId/SecretKey
+# 2) 写入 .env（Key 只放本地，切勿提交仓库）
+AGENTFLOW_LLM_PROVIDER=hy4
+AGENTFLOW_LLM_BASE_URL=https://api.hunyuan.cloud.tencent.com/v1
+AGENTFLOW_LLM_API_KEY=你的_TokenHub_Key
+AGENTFLOW_LLM_MODEL=hy4-flash
+
+# 方案 B：Agnes 3.0 Flash（免费、OpenAI 兼容）
 # 1) 在 https://platform.agnes-ai.com/settings/apiKeys 创建 API Key
-# 2) 设置环境变量（Key 只放环境变量/.env，不要写进代码或提交到仓库）
-#    也可直接写进项目根目录 .env，启动时自动读取（显式环境变量优先）
+# 2) 国际站 Key 必须用 apihub 端点，国内站会返回 401
 export AGENTFLOW_LLM_PROVIDER=agnes
-export AGENTFLOW_LLM_BASE_URL=https://api.agnes-ai.cn/v1   # 国内站；国际站见下方说明
+export AGENTFLOW_LLM_BASE_URL=https://apihub.agnes-ai.com/v1
 export AGENTFLOW_LLM_API_KEY=你的_Agnes_Key
 export AGENTFLOW_LLM_MODEL=agnes-3.0-flash
 
-# 方案 B：其它 OpenAI 兼容服务
+# 方案 C：其它 OpenAI 兼容服务
 export AGENTFLOW_LLM_PROVIDER=openai
 export AGENTFLOW_LLM_BASE_URL=https://api.example.com/v1
 export AGENTFLOW_LLM_API_KEY=sk-...
 export AGENTFLOW_LLM_MODEL=gpt-4o-mini
 
-# 方案 C：本地 Ollama（无需 API Key，显式指定可忽略上面的兼容配置）
+# 方案 D：本地 Ollama（无需 API Key，显式指定可忽略上面的兼容配置）
 export AGENTFLOW_LLM_PROVIDER=ollama
 export AGENTFLOW_LLM_MODEL=deepseek-r1:1.5b
 ```
+
+**注意**：WorkBuddy 内置的 Hy4 flash 免费额度只在其应用内可用，没有对外 API 端点；本项目调用 Hy4 flash 必须自己申请 TokenHub Key。
+
+**全切模型模式**：当前 `llm_answer` 对所有有证据的事实题都调用配置的大模型抽取（不再走本地快速路径），模型名统一显示实际调用名。证据约束仍保留：模型输出必须是证据子集才采纳，否则回退证据原句，避免幻觉。
 
 **Agnes 接入要点**：
 
@@ -125,7 +137,7 @@ web_search ──→ llm_answer(evidence)
 
 **检索相关性加固（真实 bug 回归）**：早期"中国有多少省份"被拆出泛化词"中国"，命中所有含该字的语料，加上 CEO/创始人关系词堆砌，最终选中小米CEO句答非所问。现已三重加固：① 疑问量词（多少/几个/哪些）进入停用词，长中文块拆 2-gram 提取核心实词（"中国省份"→"中国"+"省份"）；② 泛化词（中国/公司/一种等）降权，句子必须命中至少一个非泛化核心词才算证据；③ 打分改为"关键词覆盖度优先 + 关系词仅小幅加权"，含"省份"的行政区划句压过只堆关系词的小米句。已补本地语料"中国行政区划"。
 
-**快速抽取（性能）**：本地精选语料命中且 `evidence_score>=6` 时，`llm_answer` 直接返回证据句，跳过 LLM 调用（返回 `model=extractive(local_kb)`）。实测"中国有多少省份"端到端从 **9713ms 降至 0.9ms**；仅在低置信度证据时才调用模型做抽取。
+**模型调用策略**：曾实现过高置信度本地证据的"快速抽取"短路（0.9ms），但当前已按需求改为**所有有证据的事实题一律调用配置的大模型**（如 Hy4 flash）做抽取，统一回答体验与模型来源。代价是事实题从毫秒级变为一次模型往返（Hy4 flash 官方标称解码 >150 tps）；证据硬约束不变，杜绝幻觉。若日后想恢复极速模式，只需在 `llm_answer` 里恢复 `source=local_kb 且 score>=6` 的短路分支。
 
 **边界**：本地语料只覆盖少量演示实体，冷门问题依赖在线维基百科与外网；1.5B 模型仍不强，这里用"抽取式 + 证据兜底"把它约束住，而不是指望它记住事实。要覆盖更广的事实，扩充 `backend/tools/realworld.py` 的 `_LOCAL_CORPUS` 或换更大模型 + 检索源即可。评测与离线演示可给 `web_search` 传 `offline_only=True` 强制只用本地语料。
 

@@ -120,20 +120,28 @@ def test_web_search_quantity_query_not_hijacked_by_generic_token():
     assert "23个省" in out["best_evidence"] or "34个省级行政区" in out["best_evidence"]
 
 
-def test_llm_answer_extractive_fast_path():
-    """高置信度本地证据直接抽取，跳过 LLM（9.7s -> 0ms）。"""
-    from backend.tools.realworld import llm_answer
+def test_llm_answer_always_calls_model(monkeypatch):
+    """全切模型模式：即使高置信度本地证据也必须调用配置的大模型。"""
+    from backend.tools import realworld
 
+    called = {"n": 0}
+
+    def fake_call(prompt, model, timeout=60):
+        called["n"] += 1
+        # 模型返回证据的子集，应被采纳
+        return "中国共有23个省", "hy4-flash"
+
+    monkeypatch.setattr(realworld, "_call_llm", fake_call)
     evidence = {
         "source": "local_kb",
         "evidence_found": True,
         "evidence_score": 14,
         "best_evidence": "中国共有23个省、5个自治区、4个直辖市和2个特别行政区",
     }
-    out = as_tool(llm_answer).callable("中国有多少省份", evidence=evidence)
+    out = as_tool(realworld.llm_answer).callable("中国有多少省份", evidence=evidence)
+    assert called["n"] == 1, "高置信度证据也必须调用模型"
     assert out["grounded"] is True
-    assert out["elapsed_ms"] == 0
-    assert out["model"] == "extractive(local_kb)"
+    assert out["model"] == "hy4-flash"
     assert "23个省" in out["answer"]
 
 

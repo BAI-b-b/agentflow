@@ -534,24 +534,8 @@ def llm_answer(
             "elapsed_ms": 0,
         }
 
-    # 快速抽取：本地精选语料置信度足够高时，证据句本身就是答案，
-    # 无需再调 LLM（实测 Agnes 一次调用约 9.7s，简单事实题不值得）。
-    # 高置信度证据来自 score>=6 的精选句；低分仍走模型抽取。
-    score = float(info.get("evidence_score", 0) or 0)
-    if (
-        has_evidence_arg
-        and info.get("source") == "local_kb"
-        and score >= 6
-        and best
-    ):
-        return {
-            "question": question,
-            "answer": best,
-            "model": "extractive(local_kb)",
-            "grounded": True,
-            "evidence_used": best,
-            "elapsed_ms": 0.0,
-        }
+    # 所有事实题统一交给配置的 LLM（如 Hy4 flash）抽取，不走本地快速路径。
+    # 证据仍是硬约束：模型输出必须是证据子集，否则回退证据原句，杜绝幻觉。
 
     if has_evidence_arg:
         # 只把干净的证据原文喂给模型，别把整个结果 dict 的字面量当成"资料"
