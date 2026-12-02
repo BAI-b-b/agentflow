@@ -136,8 +136,30 @@ class RulePlanner:
                 )
             )
 
-        # 意图 5：事实问答（真实检索 → 基于证据回答，避免小模型凭空编造）
+        # 意图 5：天气查询（专用工具，避免规划器拿 http_probe 抓原始响应头）
         available = {tool.name for tool in self.registry.list_tools()}
+        if "weather" in available and re.search(r"天气|气温|天气预报|下雨|温度", text):
+            # 城市名：优先从已知常见城市反查，避免正则把"近/未来/天气"吃进去
+            known_cities = (
+                "广州", "北京", "上海", "深圳", "杭州", "成都", "武汉",
+                "西安", "南京", "重庆", "长沙", "香港",
+            )
+            city = next((c for c in known_cities if c in text), None)
+            if not city:
+                cleaned = re.sub(
+                    r"天气预报|天气|气温|温度|未来|这周|近几天|这几天|近|几|多少|"
+                    r"\d+\s*天|市|的|查询|问一下|告诉我|下雨",
+                    " ", text,
+                )
+                match = re.search(r"([\u4e00-\u9fa5]{2,4})", cleaned)
+                city = match.group(1) if match else (context.get("city") or "广州")
+            days_match = re.search(r"(\d+)\s*天", text)
+            days = min(int(days_match.group(1)), 5) if days_match else 5
+            nodes.append(
+                TaskNode(id="t_weather", tool="weather", params={"city": city, "days": days})
+            )
+
+        # 意图 6：事实问答（真实检索 → 基于证据回答，避免小模型凭空编造）
         if (
             re.search(r"是谁|是什么|谁是|哪个|哪一年|何时|在哪", text)
             and not any(node.tool == "mock_search" for node in nodes)

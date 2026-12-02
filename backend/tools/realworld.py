@@ -5,6 +5,7 @@
     - run_pytest: 真实启动 pytest 子进程，采集通过率
     - file_inventory: 统计目录文件分布，识别超大文件
     - http_probe: 真实 HTTP 探测（urllib，带超时），用于链路健康检查
+    - weather: 城市天气预报（Open-Meteo 5 天 / wttr.in 3 天回退，带缓存）
 """
 
 from __future__ import annotations
@@ -268,6 +269,128 @@ def date_diff(target: str) -> Dict[str, Any]:
     }
 
 
+# 天气代码 → 中文（WMO code，Open-Meteo 使用同一套）
+_WEATHER_CODES = {
+    0: "晴", 1: "大部晴朗", 2: "局部多云", 3: "阴",
+    45: "有雾", 48: "雾凇", 51: "小毛毛雨", 53: "毛毛雨", 55: "大毛毛雨",
+    61: "小雨", 63: "中雨", 65: "大雨", 71: "小雪", 73: "中雪", 75: "大雪",
+    80: "阵雨", 81: "中阵雨", 82: "强阵雨", 95: "雷阵雨", 96: "雷阵雨伴冰雹",
+}
+
+# 常见城市经纬度（避免再引入地理编码 API）
+_CITY_COORDS = {
+    "广州": (23.13, 113.26), "北京": (39.90, 116.41), "上海": (31.23, 121.47),
+    "深圳": (22.54, 114.06), "杭州": (30.27, 120.15), "成都": (30.57, 104.07),
+    "武汉": (30.59, 114.30), "西安": (34.34, 108.94), "南京": (32.06, 118.80),
+    "重庆": (29.56, 106.55), "长沙": (28.23, 112.94), "香港": (22.32, 114.17),
+}
+
+# 天气缓存：{city_days: (expire_ts, result)}，避免每次都等网络往返
+_weather_cache: Dict[str, tuple] = {}
+
+
+@tool(
+    name="weather",
+    description="查询城市未来几天的天气预报，返回日期、天气状况、最高/最低气温。支持广州/北京/上海等常见城市，days 为天数。",
+    parameters=[
+        ToolParameter(name="city", type="string", description="城市名，如 广州"),
+        ToolParameter(name="days", type="integer", description="预报天数（默认5，最多5）", required=False, default=5),
+    ],
+)
+def weather(city: str, days: int = 5) -> Dict[str, Any]:
+    """真实天气查询：Open-Meteo 优先（5天），失败回退 wttr.in（3天）。"""
+    days = max(1, min(int(days or 5), 5))
+    city = (city or "").strip()
+    key = f"{city}_{days}"
+    now = time.time()
+    cached = _weather_cache.get(key)
+    if cached and cached[0] > now:
+        return {**cached[1], "cached": True}
+
+    lat, lon = _CITY_COORDS.get(city, (None, None))
+    result: Dict[str, Any] = {"city": city, "requested_days": days, "source": "none", "days": []}
+
+    # 源 1：Open-Meteo（支持 5 天；本机直连不通，走 7897 代理）
+    if lat is not None:
+        url = (
+            "https://api.open-meteo.com/v1/forecast?"
+            f"latitude={lat}&longitude={lon}"
+            "&daily=weather_code,temperature_2m_max,temperature_2m_min"
+            f"&forecast_days={days}&timezone=Asia%2FShanghai"
+        )
+        try:
+            opener = urllib.request.build_opener(
+                urllib.request.ProxyHandler({"http": "http://127.0.0.1:7897", "https": "http://127.0.0.1:7897"})
+            )
+            req = urllib.request.Request(url, headers={"User-Agent": "AgentFlow/1.0"})
+            with opener.open(req, timeout=12) as resp:
+                data = json.loads(resp.read().decode("utf-8", "ignore"))
+            daily = data.get("daily", {})
+            dates = daily.get("time", [])
+            codes = daily.get("weather_code", [])
+            highs = daily.get("temperature_2m_max", [])
+            lows = daily.get("temperature_2m_min", [])
+            rows = []
+            for i, d in enumerate(dates):
+                code = codes[i] if i < len(codes) else None
+                rows.append({
+                    "date": d,
+                    "weather": _WEATHER_CODES.get(code, f"天气代码{code}"),
+                    "high_c": highs[i] if i < len(highs) else None,
+                    "low_c": lows[i] if i < len(lows) else None,
+                })
+            if rows:
+                result.update(source="open-meteo", days=rows, note="来自 Open-Meteo 实时预报")
+        except Exception as exc:  # noqa: BLE001
+            result["note"] = f"Open-Meteo 不可用（{type(exc).__name__}），回退 wttr.in"
+
+    # 源 2：wttr.in 直连（免费版仅 3 天）
+    if not result["days"]:
+        try:
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            req = urllib.request.Request(
+                f"https://wttr.in/{urllib.parse.quote(city)}?format=j1",
+                headers={"User-Agent": "AgentFlow/1.0"},
+            )
+            with opener.open(req, timeout=15) as resp:
+                data = json.loads(resp.read().decode("utf-8", "ignore"))
+            rows = []
+            for d in data.get("weather", [])[:days]:
+                hour = (d.get("hourly") or [{}])[0]
+                desc_map = {
+                    "sunny": "晴", "clear": "晴", "partly cloudy": "局部多云",
+                    "cloudy": "多云", "overcast": "阴", "mist": "有雾",
+                    "patchy rain nearby": "局部有雨", "light rain": "小雨",
+                    "moderate rain": "中雨", "heavy rain": "大雨",
+                    "severe smog": "严重雾霾", "smoke": "烟霾", "smoky haze": "烟霾",
+                }
+                raw = (hour.get("weatherDesc") or [{}])[0].get("value", "").strip()
+                rows.append({
+                    "date": d.get("date"),
+                    "weather": desc_map.get(raw.lower(), raw),
+                    "high_c": int(d.get("maxtempC", 0)),
+                    "low_c": int(d.get("mintempC", 0)),
+                })
+            if rows:
+                result.update(
+                    source="wttr.in",
+                    days=rows,
+                    note=(result.get("note", "") + "；" if result.get("note") else "")
+                    + f"wttr.in 免费版仅 {len(rows)} 天预报",
+                )
+        except Exception as exc:  # noqa: BLE001
+            result["note"] = result.get("note", "") + f"；wttr.in 不可用（{type(exc).__name__}）"
+
+    if not result["days"]:
+        return result
+
+    # 生成一句话摘要，便于前端直接展示
+    parts = [f"{r['date']} {r['weather']} {r['low_c']}~{r['high_c']}℃" for r in result["days"]]
+    result["summary"] = f"{city}未来{len(result['days'])}天天气：" + "；".join(parts)
+    _weather_cache[key] = (now + 600, result)
+    return result
+
+
 def _coerce_evidence(evidence: Any) -> Dict[str, Any]:
     """把 evidence 统一成 dict。
 
@@ -411,6 +534,25 @@ def llm_answer(
             "elapsed_ms": 0,
         }
 
+    # 快速抽取：本地精选语料置信度足够高时，证据句本身就是答案，
+    # 无需再调 LLM（实测 Agnes 一次调用约 9.7s，简单事实题不值得）。
+    # 高置信度证据来自 score>=6 的精选句；低分仍走模型抽取。
+    score = float(info.get("evidence_score", 0) or 0)
+    if (
+        has_evidence_arg
+        and info.get("source") == "local_kb"
+        and score >= 6
+        and best
+    ):
+        return {
+            "question": question,
+            "answer": best,
+            "model": "extractive(local_kb)",
+            "grounded": True,
+            "evidence_used": best,
+            "elapsed_ms": 0.0,
+        }
+
     if has_evidence_arg:
         # 只把干净的证据原文喂给模型，别把整个结果 dict 的字面量当成"资料"
         if info.get("results"):
@@ -534,6 +676,14 @@ _LOCAL_CORPUS: Dict[str, Dict[str, str]] = {
             "「人工智能」一词在1956年的达特茅斯会议上被正式提出。"
         ),
     },
+    "中华人民共和国行政区划": {
+        "url": "https://zh.wikipedia.org/wiki/中华人民共和国行政区划",
+        "text": (
+            "中国的省份数量：中国共有23个省，另外有5个自治区、4个直辖市和2个特别行政区。"
+            "中国共有34个省级行政区，包括23个省、5个自治区、4个直辖市和2个特别行政区。"
+            "中国的省份指省、自治区与直辖市；若只算省则为23个，连同自治区等省级行政区共34个。"
+        ),
+    },
 }
 
 # 关系/属性词：证据句里出现这些词，更可能是直接回答问题的句子。
@@ -545,7 +695,8 @@ _RELATION_HINTS = (
 )
 
 _QUERY_STOP = re.compile(
-    r"是谁|是什么|谁是|哪个|哪一年|何时|在哪|请问|到底|呢|吗|\?|？|的"
+    r"是什么|是什么|是谁|谁是|哪个|哪些|哪一种|有多少|多少|几个|几|哪一年|哪天|何时|"
+    r"在哪|哪里|请问|到底|呢|吗|啊|呀|\?|？|的|了"
 )
 
 # 在线源熔断状态：连续失败后短时间内直接走离线语料，避免演示时每次都卡超时。
@@ -565,9 +716,12 @@ def _fact_keywords(query: str) -> List[str]:
     keywords: List[str] = []
     for token in base:
         keywords.append(token)
-        # 长中文词补上前两字，保证"小米集团创始人"也能命中"小米"
+        # 长中文词拆成 2-gram 实词：既保证"小米集团创始人"命中"小米"，
+        # 也让"中国省份"能拆出"中国"+"省份"这类核心实词，避免整块串
+        # （如"中国有多少省"）把真正的疑问对象吞掉。
         if len(token) > 2 and re.fullmatch(r"[\u4e00-\u9fa5]+", token):
-            keywords.append(token[:2])
+            for i in range(len(token) - 1):
+                keywords.append(token[i : i + 2])
         keywords.extend(synonyms.get(token.upper(), []))
     return list(dict.fromkeys(keywords))
 
@@ -578,19 +732,40 @@ _NOISE_HINTS = (
     "回应称", "据报道", "透露", "致辞", "受访",
 )
 
+# 泛化词：出现广泛、不足以定位查询主题（如"中国"会命中所有含该字的语料）。
+# 命中它们只给很低权重，且不能单独把一句话变成"相关证据"。
+_GENERIC_TOKENS = {
+    "中国", "我国", "国家", "公司", "企业", "一个", "一种", "是由", "具有",
+    "这个", "那个", "可以", "通过", "以及", "其他", "相关", "主要", "包括",
+}
+
 
 def _sentence_score(sentence: str, keywords: List[str]) -> int:
-    """证据句打分：关键词命中 + 关系词加权，新闻/日期句降权。
+    """证据句打分：关键词覆盖度为先，关系词加权，新闻/日期句降权。
 
-    维基百科全文里"2026年4月，小米CEO雷军预告…"这类时间线句子会同时
-    命中多个关键词，容易盖过"雷军是…首席执行官"这种定义句，故显式降权。
+    设计要点：
+    - 命中的关键词种类越多，得分越高（覆盖度优先），且长关键词权重更大；
+      这样"中国有多少省份"里命中"省份"的句子，能压过只命中泛化词"中国"
+      却堆了一堆 CEO/创始人关系词的小米句。
+    - 关系词只作小幅加分，不能反客为主。
+    - 维基百科全文里"2026年4月，小米CEO雷军预告…"这类时间线句显式降权。
     """
     low = sentence.lower()
-    kw_hits = sum(2 for kw in keywords if kw.lower() in low)
+    # 若查询里有非泛化核心词，句子必须命中其中至少一个才算相关。
+    # 防止"中国有多少省份"因命中泛化词"中国"而选中小米/雷军句。
+    core = [kw for kw in keywords if kw not in _GENERIC_TOKENS]
+    if core and not any(kw.lower() in low for kw in core):
+        return 0
+    # 覆盖度优先：核心词命中权重高、泛化词权重低；命中数按平方放大差距
+    hit_weights = [
+        (max(2, len(kw)) if kw not in _GENERIC_TOKENS else 1)
+        for kw in keywords if kw.lower() in low
+    ]
+    kw_score = sum(hit_weights) + len(hit_weights) ** 2
     relation_hits = sum(1 for hint in _RELATION_HINTS if hint.lower() in low)
     noise = sum(1 for hint in _NOISE_HINTS if hint in sentence)
     news_date = 2 if re.search(r"(19|20)\d{2}年\d{1,2}月", sentence) else 0
-    return max(0, kw_hits + relation_hits - noise * 2 - news_date)
+    return max(0, kw_score + relation_hits - noise * 2 - news_date)
 
 
 def _evidence_sentences(text: str, keywords: List[str], limit: int = 3) -> List[str]:
@@ -766,6 +941,6 @@ def register_realworld_tools(registry) -> None:
 
     for func in (
         ast_scan, run_pytest, file_inventory, http_probe,
-        date_diff, llm_answer, web_search,
+        date_diff, llm_answer, web_search, weather,
     ):
         registry.register(as_tool(func))

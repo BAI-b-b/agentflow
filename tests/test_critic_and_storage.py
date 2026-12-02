@@ -281,3 +281,23 @@ def test_critic_rejects_no_evidence():
     verdict = CriticAgent().review(result)
     assert verdict.passed is False
     assert any("未找到可靠证据" in r for r in verdict.reasons)
+
+
+def test_rule_planner_weather_intent():
+    """天气问句必须走 weather 专用工具，且正确提取城市与天数。"""
+    from backend.tools.realworld import register_realworld_tools
+
+    registry = ToolRegistry()
+    register_builtin_tools(registry)
+    register_realworld_tools(registry)
+    planner = RulePlanner(registry, use_real_llm_fallback=False)
+
+    workflow = planner.plan("广州近5天天气")
+    assert len(workflow.nodes) == 1
+    node = workflow.nodes[0]
+    assert node.tool == "weather"
+    assert node.params["city"] == "广州"
+    assert node.params["days"] == 5
+
+    workflow2 = planner.plan("北京未来3天天气")
+    assert workflow2.nodes[0].params == {"city": "北京", "days": 3}

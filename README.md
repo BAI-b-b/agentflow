@@ -61,7 +61,9 @@ curl localhost:8000/api/v1/history
 curl localhost:8000/api/v1/history/stats/summary
 ```
 
-跑测试：`pytest -q`（33 个，全过）。工具评测集 30 个用例全过（算术 / 文本 / JSON / 检索 / 日期倒计时 / 事实检索 / 真实工具，含预期报错路径），`GET /api/v1/evaluation` 返回总体与分工具通过率。
+跑测试：`pytest -q`（37 个，全过）。工具评测集 30 个用例全过（算术 / 文本 / JSON / 检索 / 日期倒计时 / 事实检索 / 真实工具，含预期报错路径），`GET /api/v1/evaluation` 返回总体与分工具通过率。
+
+**内置真实工具**：`ast_scan`（代码静态分析）、`run_pytest`、`file_inventory`、`http_probe`（HTTP 探测）、`date_diff`（日期倒计时）、`web_search`（事实检索）、`llm_answer`（证据约束问答）、`weather`（城市天气预报）。天气走 Open-Meteo（5 天，经本机 7897 代理）优先、wttr.in 直连（3 天）回退，带 10 分钟缓存；问"广州近5天天气"会直接规划成单个 `weather` 节点，不会再误用 `http_probe` 抓原始响应头。
 
 ## 要不要接 LLM
 
@@ -70,9 +72,10 @@ curl localhost:8000/api/v1/history/stats/summary
 ```bash
 # 方案 A：Agnes 3.0 Flash（免费、OpenAI 兼容、无需本地显卡）
 # 1) 在 https://platform.agnes-ai.com/settings/apiKeys 创建 API Key
-# 2) 设置环境变量（Key 只放环境变量，不要写进代码或提交到仓库）
+# 2) 设置环境变量（Key 只放环境变量/.env，不要写进代码或提交到仓库）
+#    也可直接写进项目根目录 .env，启动时自动读取（显式环境变量优先）
 export AGENTFLOW_LLM_PROVIDER=agnes
-export AGENTFLOW_LLM_BASE_URL=https://api.agnes-ai.cn/v1
+export AGENTFLOW_LLM_BASE_URL=https://api.agnes-ai.cn/v1   # 国内站；国际站见下方说明
 export AGENTFLOW_LLM_API_KEY=你的_Agnes_Key
 export AGENTFLOW_LLM_MODEL=agnes-3.0-flash
 
@@ -90,8 +93,8 @@ export AGENTFLOW_LLM_MODEL=deepseek-r1:1.5b
 **Agnes 接入要点**：
 
 - 不需要 CC Switch。CC Switch 是给 Claude Code / Codex 这类 CLI 工具改配置用的，管不到本项目这个 FastAPI 应用；本项目直接读环境变量即可。
-- 兼容端点用 OpenAI 的 `/chat/completions`，请求头 `Authorization: Bearer <key>`，响应取 `choices[0].message.content`。国内站 `https://api.agnes-ai.cn/v1`，国际站 `https://apihub.agnes-ai.com/v1`，两站 Key 不通用，按注册站点选择。
-- `llm_answer` 与 Critic 复核共用同一通道；`langchain-openai` / `langchain-ollama` 是**可选**的：装了可用 LangChain 规划器，没装则 Critic 与问答走内置 urllib 通道，核心功能不受影响。
+- 兼容端点用 OpenAI 的 `/chat/completions`，请求头 `Authorization: Bearer <key>`，响应取 `choices[0].message.content`。国内站 `https://api.agnes-ai.cn/v1`，国际站 `https://apihub.agnes-ai.com/v1`，两站 Key 不通用，按注册站点选择。实测：用国际站 Key 访问国内站返回 HTTP 401「无效的令牌」，换国际站端点即 200——配置时若报 401，先核对端点与 Key 是否同一站点。两站均可国内直连，无需代理。
+- `llm_answer` 与 Critic 复核共用同一通道；`langchain-openai` / `langchain-ollama` 是**可选**的：装了可用 LangChain 规划器，没装则 Critic 与问答走内置 urllib 通道，核心功能不受影响。本机已安装 `langchain-openai 1.8.5`，并在 Agnes 配置下验证：`_build_llm()` 返回 `ChatOpenAI`、规划器自动升级为 `LangChainPlanner`、Critic 启用 LangChain 复核。Python 3.13 安装时 `tiktoken` 需 cp313 wheel，若 pip 解析失败可从 `files.pythonhosted.org` 手动下载后本地安装（清华镜像对该 wheel 返回 403，PyPI 官方源直连可用）。
 - 环境变量也可简写为 `AGNES_API_KEY`（Agnes 专用）或 `OPENAI_API_KEY`（通用兜底），优先级：`AGENTFLOW_LLM_API_KEY` > `AGNES_API_KEY` > `OPENAI_API_KEY`。
 
 LLM 输出解析失败会自动降级回规则规划器——线上不能因为模型抽风就挂掉。规划器还会从注册表自动读取真实工具列表喂给 LLM，避免小模型把 `calculator` 编成"计算器"导致工具找不到。
@@ -120,6 +123,10 @@ web_search ──→ llm_answer(evidence)
 
 **答案以证据为准**：`llm_answer` 只把干净的证据原文喂给模型，且只有当模型输出**完全是证据的子集**（如精简成"雷军"）时才采用；照抄资料噪声、编造人名、"资料中未找到"一律回退到证据原句。返回带 `grounded` / `evidence_used`，来源可追溯。实测同一条"小米CEO是谁"连续 3 次均稳定返回「雷军是小米集团的创始人、董事长兼首席执行官（CEO）」，复核 PASS。
 
+**检索相关性加固（真实 bug 回归）**：早期"中国有多少省份"被拆出泛化词"中国"，命中所有含该字的语料，加上 CEO/创始人关系词堆砌，最终选中小米CEO句答非所问。现已三重加固：① 疑问量词（多少/几个/哪些）进入停用词，长中文块拆 2-gram 提取核心实词（"中国省份"→"中国"+"省份"）；② 泛化词（中国/公司/一种等）降权，句子必须命中至少一个非泛化核心词才算证据；③ 打分改为"关键词覆盖度优先 + 关系词仅小幅加权"，含"省份"的行政区划句压过只堆关系词的小米句。已补本地语料"中国行政区划"。
+
+**快速抽取（性能）**：本地精选语料命中且 `evidence_score>=6` 时，`llm_answer` 直接返回证据句，跳过 LLM 调用（返回 `model=extractive(local_kb)`）。实测"中国有多少省份"端到端从 **9713ms 降至 0.9ms**；仅在低置信度证据时才调用模型做抽取。
+
 **边界**：本地语料只覆盖少量演示实体，冷门问题依赖在线维基百科与外网；1.5B 模型仍不强，这里用"抽取式 + 证据兜底"把它约束住，而不是指望它记住事实。要覆盖更广的事实，扩充 `backend/tools/realworld.py` 的 `_LOCAL_CORPUS` 或换更大模型 + 检索源即可。评测与离线演示可给 `web_search` 传 `offline_only=True` 强制只用本地语料。
 
 ## 目录
@@ -139,7 +146,7 @@ backend/
 apps/
   repo_doctor.py   仓库体检应用（完整 DAG 示例）
 frontend/        React 界面（执行历史、评测分工具统计、Critic 结果展示）
-tests/           33 个测试
+tests/           37 个测试
 ```
 
 ## 设计取舍与边界

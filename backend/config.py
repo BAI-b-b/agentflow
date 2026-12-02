@@ -4,6 +4,26 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass
+from pathlib import Path
+
+
+def _load_dotenv() -> None:
+    """把项目根目录 .env 的键值对注入 os.environ（零依赖）。
+
+    只填未设置的变量，显式导出的环境变量优先（12-factor）。
+    """
+    env_path = Path(__file__).resolve().parent.parent / ".env"
+    if not env_path.is_file():
+        return
+    for raw in env_path.read_text(encoding="utf-8").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        key = key.strip()
+        value = value.strip().strip('"').strip("'")
+        if key and key not in os.environ:
+            os.environ[key] = value
 
 
 @dataclass(frozen=True)
@@ -29,7 +49,8 @@ class Settings:
 
     @classmethod
     def from_env(cls) -> "Settings":
-        """从环境变量构造配置。"""
+        """从环境变量构造配置（.env 仅作缺省补充）。"""
+        _load_dotenv()
         return cls(
             app_name=os.getenv("AGENTFLOW_APP_NAME", "AgentFlow"),
             app_version=os.getenv("AGENTFLOW_VERSION", "0.1.0"),

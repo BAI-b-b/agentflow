@@ -47,6 +47,9 @@ _PLAN_PROMPT = """你是一个任务规划器。请把用户的指令拆解成�
 1. 每一步的 tool 必须从可用工具中选择；
 2. 若某步依赖前一步结果，在 depends_on 中填写前置任务 id，并在 params 中用 {{{{任务id.output}}}} 引用；
 3. 最多 10 步。
+4. 选对工具（重要）：查询天气/气温用 weather，不要用 http_probe 抓网页；
+   计算日期间隔用 date_diff；查人物/实体事实用 web_search + llm_answer；
+   http_probe 只用于探测某个 URL 的 HTTP 状态，不用于回答问题。
 """
 
 

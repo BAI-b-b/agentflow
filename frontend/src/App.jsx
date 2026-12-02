@@ -10,6 +10,7 @@ const EXAMPLES = [
   '搜索 DAG 工作流引擎并总结一下',
   '从 {"a":{"b":7}} 中提取 a.b',
   '距离2027年还有多久',
+  '广州近5天天气',
 ]
 
 function Icon({ name, size = 18 }) {

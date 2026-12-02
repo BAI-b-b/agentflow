@@ -100,6 +100,43 @@ def test_web_search_no_evidence():
     assert out["best_evidence"] == ""
 
 
+def test_web_search_quantity_query_not_hijacked_by_generic_token():
+    """数量问句不能被泛化词"中国"劫持到小米CEO句（真实 bug 回归）。
+
+    "中国有多少省份"必须提取出核心词"省份"，命中行政区划语料，
+    且证据句包含具体数量，而不是关系词堆砌的 CEO 定义句。
+    """
+    from backend.tools.realworld import web_search, _fact_keywords
+
+    kws = _fact_keywords("中国有多少省份")
+    assert "省份" in kws
+
+    out = as_tool(web_search).callable("中国有多少省份", offline_only=True)
+    assert out["source"] == "local_kb"
+    assert out["evidence_found"] is True
+    assert "省份" in out["best_evidence"]
+    assert "小米" not in out["best_evidence"]
+    assert "雷军" not in out["best_evidence"]
+    assert "23个省" in out["best_evidence"] or "34个省级行政区" in out["best_evidence"]
+
+
+def test_llm_answer_extractive_fast_path():
+    """高置信度本地证据直接抽取，跳过 LLM（9.7s -> 0ms）。"""
+    from backend.tools.realworld import llm_answer
+
+    evidence = {
+        "source": "local_kb",
+        "evidence_found": True,
+        "evidence_score": 14,
+        "best_evidence": "中国共有23个省、5个自治区、4个直辖市和2个特别行政区",
+    }
+    out = as_tool(llm_answer).callable("中国有多少省份", evidence=evidence)
+    assert out["grounded"] is True
+    assert out["elapsed_ms"] == 0
+    assert out["model"] == "extractive(local_kb)"
+    assert "23个省" in out["answer"]
+
+
 def test_evidence_sentences_downweight_news():
     """新闻/时间线句降权后，定义句才能排到最前。"""
     from backend.tools.realworld import _evidence_sentences, _fact_keywords
@@ -209,3 +246,43 @@ def test_llm_channel_ollama_when_explicit(monkeypatch):
     )
     monkeypatch.setattr(config, "settings", fake_settings)
     assert realworld._resolve_llm()[0] == "ollama"
+
+
+def test_weather_tool_parses_open_meteo(monkeypatch):
+    """天气工具解析 Open-Meteo 的 daily 数据，返回结构化 5 天预报。"""
+    import io
+    import json as jsonlib
+    from backend.tools import realworld
+
+    realworld._weather_cache.clear()
+    payload = {
+        "daily": {
+            "time": ["2026-12-02", "2026-12-03"],
+            "weather_code": [0, 61],
+            "temperature_2m_max": [26.3, 28.8],
+            "temperature_2m_min": [18.0, 19.5],
+        }
+    }
+
+    class FakeResp:
+        def read(self):
+            return jsonlib.dumps(payload).encode("utf-8")
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    class FakeOpener:
+        def open(self, req, timeout=None):
+            return FakeResp()
+
+    monkeypatch.setattr(realworld.urllib.request, "build_opener", lambda *a, **k: FakeOpener())
+    out = realworld.weather("广州", 5)
+    assert out["source"] == "open-meteo"
+    assert len(out["days"]) == 2
+    assert out["days"][0]["weather"] == "晴"
+    assert out["days"][1]["weather"] == "小雨"
+    assert "℃" in out["summary"]
+    assert realworld.weather("广州", 5).get("cached") is True
