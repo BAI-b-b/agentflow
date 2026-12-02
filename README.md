@@ -61,9 +61,9 @@ curl localhost:8000/api/v1/history
 curl localhost:8000/api/v1/history/stats/summary
 ```
 
-跑测试：`pytest -q`（38 个，全过）。工具评测集 30 个用例全过（算术 / 文本 / JSON / 检索 / 日期倒计时 / 事实检索 / 真实工具，含预期报错路径），`GET /api/v1/evaluation` 返回总体与分工具通过率。
+跑测试：`pytest -q`（40 个，全过）。工具评测集 30 个用例全过（算术 / 文本 / JSON / 检索 / 日期倒计时 / 事实检索 / 真实工具，含预期报错路径），`GET /api/v1/evaluation` 返回总体与分工具通过率。
 
-**内置真实工具**：`ast_scan`（代码静态分析）、`run_pytest`、`file_inventory`、`http_probe`（HTTP 探测）、`date_diff`（日期倒计时）、`web_search`（事实检索）、`llm_answer`（证据约束问答）、`weather`（城市天气预报）。天气走 Open-Meteo（5 天，经本机 7897 代理）优先、wttr.in 直连（3 天）回退，带 10 分钟缓存；问"广州近5天天气"会直接规划成单个 `weather` 节点，不会再误用 `http_probe` 抓原始响应头。
+**内置真实工具**：`ast_scan`（代码静态分析）、`run_pytest`、`file_inventory`、`http_probe`（HTTP 探测）、`date_diff`（日期倒计时）、`web_search`（事实检索）、`llm_answer`（证据约束问答）、`weather`（城市天气预报）、`distance`（城市直线距离）。天气走 Open-Meteo（5 天，经本机 7897 代理）优先、wttr.in 直连（3 天）回退，带 10 分钟缓存；问"广州近5天天气"会直接规划成单个 `weather` 节点，不会再误用 `http_probe` 抓原始响应头。`distance` 用 haversine 大圆公式精确计算城市间直线距离，不靠检索或模型记忆——"广州到北京直线距离""上海离北京多远"会规划成单个 `distance` 节点，直接给出 1888 公里这样的精确结果。
 
 ## 要不要接 LLM
 
@@ -160,7 +160,7 @@ backend/
 apps/
   repo_doctor.py   仓库体检应用（完整 DAG 示例）
 frontend/        React 界面（执行历史、评测分工具统计、Critic 结果展示）
-tests/           38 个测试
+tests/           40 个测试
 ```
 
 ## 设计取舍与边界

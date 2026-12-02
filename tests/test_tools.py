@@ -256,6 +256,29 @@ def test_llm_channel_ollama_when_explicit(monkeypatch):
     assert realworld._resolve_llm()[0] == "ollama"
 
 
+def test_distance_tool_haversine():
+    """distance 用 haversine 精确计算城市直线距离，不靠检索或模型记忆。"""
+    from backend.tools.realworld import distance
+
+    out = as_tool(distance).callable("广州", "北京")
+    assert out["method"] == "haversine (great-circle)"
+    assert 1850 <= out["distance_km"] <= 1920  # 广州-北京约 1888 km
+    assert "公里" in out["summary"]
+
+    # 别名与"市"后缀归一化
+    out2 = as_tool(distance).callable("广州市", "魔都")
+    assert out2["city1"] == "广州"
+    assert out2["city2"] == "上海"
+
+    # 同一城市距离为 0
+    assert as_tool(distance).callable("深圳", "深圳")["distance_km"] == 0.0
+
+    # 未知城市不编造距离
+    out3 = as_tool(distance).callable("火星", "北京")
+    assert out3["distance_km"] is None
+    assert "无法计算" in out3["summary"]
+
+
 def test_weather_tool_parses_open_meteo(monkeypatch):
     """天气工具解析 Open-Meteo 的 daily 数据，返回结构化 5 天预报。"""
     import io

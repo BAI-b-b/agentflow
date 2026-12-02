@@ -7,7 +7,8 @@
 
 算术意图额外支持中文数字与口语化运算表达（如"三点五乘以二"），
 在没有 LLM 的情况下也能理解常见的自然语言算式。
-另支持日期倒计时意图（如"距离2027年还有多久"），交给 date_diff 真实计算。
+另支持日期倒计时意图（如"距离2027年还有多久"），交给 date_diff 真实计算；
+城市直线距离（如"广州到北京直线距离"）交给 distance 用 haversine 精确计算。
 """
 
 from __future__ import annotations
@@ -35,6 +36,12 @@ _OP_WORDS = [
     ("减去", "-"), ("减", "-"),
     ("除以", "/"), ("除", "/"), ("÷", "/"),
 ]
+
+# 常见城市（天气/距离意图共用，避免与 realworld 循环导入重复维护）
+_KNOWN_CITIES = (
+    "广州", "北京", "上海", "深圳", "杭州", "成都", "武汉",
+    "西安", "南京", "重庆", "长沙", "香港",
+)
 
 
 class RulePlanner:
@@ -170,11 +177,7 @@ class RulePlanner:
         available = {tool.name for tool in self.registry.list_tools()}
         if "weather" in available and re.search(r"天气|气温|天气预报|下雨|温度", text):
             # 城市名：优先从已知常见城市反查，避免正则把"近/未来/天气"吃进去
-            known_cities = (
-                "广州", "北京", "上海", "深圳", "杭州", "成都", "武汉",
-                "西安", "南京", "重庆", "长沙", "香港",
-            )
-            city = next((c for c in known_cities if c in text), None)
+            city = next((c for c in _KNOWN_CITIES if c in text), None)
             if not city:
                 cleaned = re.sub(
                     r"天气预报|天气|气温|温度|未来|这周|近几天|这几天|近|几|多少|"
@@ -217,6 +220,23 @@ class RulePlanner:
                     depends_on=["t_search"],
                 )
             )
+
+        # 意图 7：城市直线距离（精确计算，不用检索或模型估算）
+        if "distance" in available and re.search(
+            r"直线距离|相距|距离.{0,12}(多远|多少公里|多少千米|公里|千米|km)"
+            r"|离.{0,12}(多远|多少公里|多少千米|公里|千米|km)",
+            text,
+            re.I,
+        ):
+            cities = [c for c in _KNOWN_CITIES if c in text]
+            if len(cities) >= 2:
+                nodes.append(
+                    TaskNode(
+                        id="t_distance",
+                        tool="distance",
+                        params={"city1": cities[0], "city2": cities[1]},
+                    )
+                )
 
         # 兜底：真实 LLM（Hy4 flash / Agnes / Ollama）可用则直接回答，否则退回 mock
         if not nodes:

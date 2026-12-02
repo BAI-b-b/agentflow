@@ -6,6 +6,7 @@
     - file_inventory: 统计目录文件分布，识别超大文件
     - http_probe: 真实 HTTP 探测（urllib，带超时），用于链路健康检查
     - weather: 城市天气预报（Open-Meteo 5 天 / wttr.in 3 天回退，带缓存）
+    - distance: 城市间直线距离（haversine 大圆距离，精确计算，不靠检索或模型记忆）
 """
 
 from __future__ import annotations
@@ -13,6 +14,7 @@ from __future__ import annotations
 import ast
 import asyncio
 import json
+import math
 import os
 import re
 import subprocess
@@ -389,6 +391,78 @@ def weather(city: str, days: int = 5) -> Dict[str, Any]:
     result["summary"] = f"{city}未来{len(result['days'])}天天气：" + "；".join(parts)
     _weather_cache[key] = (now + 600, result)
     return result
+
+
+# 城市别名：口语/简称 -> 标准城市名（用于 distance 意图解析）
+_CITY_ALIASES = {
+    "羊城": "广州", "穗": "广州",
+    "帝都": "北京", "京城": "北京",
+    "魔都": "上海", "申城": "上海",
+    "鹏城": "深圳", "香江": "香港",
+}
+
+
+def _match_city(name: str) -> Optional[str]:
+    """把用户输入归一到 _CITY_COORDS 的标准城市名；未知返回 None。"""
+    cleaned = re.sub(r"[\s市省区]", "", name or "")
+    if not cleaned:
+        return None
+    if cleaned in _CITY_ALIASES:
+        return _CITY_ALIASES[cleaned]
+    if cleaned in _CITY_COORDS:
+        return cleaned
+    for city in _CITY_COORDS:
+        if city in cleaned or cleaned in city:
+            return city
+    return None
+
+
+def _haversine_km(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
+    """球面大圆距离（公里）：地球平均半径 6371.0088 km。"""
+    radius = 6371.0088
+    p1, p2 = math.radians(lat1), math.radians(lat2)
+    d_phi = math.radians(lat2 - lat1)
+    d_lambda = math.radians(lon2 - lon1)
+    a = (
+        math.sin(d_phi / 2) ** 2
+        + math.cos(p1) * math.cos(p2) * math.sin(d_lambda / 2) ** 2
+    )
+    return 2 * radius * math.atan2(math.sqrt(a), math.sqrt(1 - a))
+
+
+@tool(
+    name="distance",
+    description="计算两个城市之间的直线距离（大圆距离，haversine 精确公式），返回公里数。用于'广州到北京直线距离''上海离北京多远'等问题。",
+    parameters=[
+        ToolParameter(name="city1", type="string", description="出发城市，如 广州"),
+        ToolParameter(name="city2", type="string", description="目标城市，如 北京"),
+    ],
+)
+def distance(city1: str, city2: str) -> Dict[str, Any]:
+    """精确计算城市间直线距离，不靠检索或模型记忆。"""
+    c1, c2 = _match_city(city1), _match_city(city2)
+    if not c1 or not c2:
+        unknown = city1 if not c1 else city2
+        supported = "、".join(_CITY_COORDS)
+        return {
+            "city1": city1,
+            "city2": city2,
+            "distance_km": None,
+            "supported_cities": list(_CITY_COORDS),
+            "summary": f"抱歉，暂无“{unknown}”的坐标数据，无法计算直线距离。支持城市：{supported}",
+        }
+    lat1, lon1 = _CITY_COORDS[c1]
+    lat2, lon2 = _CITY_COORDS[c2]
+    km = _haversine_km(lat1, lon1, lat2, lon2)
+    return {
+        "city1": c1,
+        "city2": c2,
+        "distance_km": round(km, 1),
+        "distance_miles": round(km * 0.621371, 1),
+        "coords": {"city1": [lat1, lon1], "city2": [lat2, lon2]},
+        "method": "haversine (great-circle)",
+        "summary": f"{c1}到{c2}的直线距离约为 {round(km)} 公里（约 {round(km * 0.621371)} 英里）",
+    }
 
 
 def _coerce_evidence(evidence: Any) -> Dict[str, Any]:
@@ -978,6 +1052,6 @@ def register_realworld_tools(registry) -> None:
 
     for func in (
         ast_scan, run_pytest, file_inventory, http_probe,
-        date_diff, llm_answer, web_search, weather,
+        date_diff, llm_answer, web_search, weather, distance,
     ):
         registry.register(as_tool(func))

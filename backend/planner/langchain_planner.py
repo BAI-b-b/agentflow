@@ -48,7 +48,8 @@ _PLAN_PROMPT = """你是一个任务规划器。请把用户的指令拆解成�
 2. 若某步依赖前一步结果，在 depends_on 中填写前置任务 id，并在 params 中用 {{{{任务id.output}}}} 引用；
 3. 最多 10 步。
 4. 选对工具（重要）：查询天气/气温用 weather，不要用 http_probe 抓网页；
-   计算日期间隔用 date_diff；查人物/实体事实用 web_search + llm_answer；
+   计算日期间隔用 date_diff；计算两个城市的直线距离/相距多远用 distance，
+   不要用检索或模型估算距离；查人物/实体事实用 web_search + llm_answer；
    http_probe 只用于探测某个 URL 的 HTTP 状态，不用于回答问题。
 5. 禁止使用 mock_search / mock_llm：它们是离线演示用的回显工具，不产生真实答案。
    检索总结一律用 web_search + llm_answer；开放问答直接用 llm_answer。

@@ -303,6 +303,31 @@ def test_rule_planner_weather_intent():
     assert workflow2.nodes[0].params == {"city": "北京", "days": 3}
 
 
+def test_rule_planner_distance_intent():
+    """直线距离问句走 distance 精确计算，不落入检索/模型兜底。"""
+    from backend.tools.realworld import register_realworld_tools
+
+    registry = ToolRegistry()
+    register_builtin_tools(registry)
+    register_realworld_tools(registry)
+    planner = RulePlanner(registry, use_real_llm_fallback=False)
+
+    for text in (
+        "广州到北京直线距离",
+        "上海离北京多远",
+        "北京和上海相距多少公里",
+    ):
+        nodes = planner.plan(text).nodes
+        assert [n.tool for n in nodes] == ["distance"], text
+
+    workflow = planner.plan("广州到北京直线距离")
+    assert set(workflow.nodes[0].params.values()) == {"广州", "北京"}
+
+    # 日期倒计时不能被距离意图误伤
+    date_nodes = planner.plan("距离2027年还有多久").nodes
+    assert [n.tool for n in date_nodes] == ["date_diff"]
+
+
 def test_rule_planner_search_and_fallback_use_real_llm():
     """配置真实 LLM 时，检索总结与兜底问答都走真实工具，不用 mock 回显。"""
     from backend.tools.realworld import register_realworld_tools
